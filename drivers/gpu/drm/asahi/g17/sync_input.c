@@ -396,20 +396,10 @@ struct dma_fence *asahi_g17_merge_fences(struct dma_fence *const *fences, size_t
 {
 	size_t i;
 
-<<<<<<< HEAD
-	/* One cursor per fence the command waits for: no contiguous pages needed. */
-	cursors = kvmalloc_array(count, sizeof(*cursors), GFP_KERNEL_ACCOUNT);
-	if (!cursors)
-		return NULL;
-	merged = __dma_fence_unwrap_merge(count, (struct dma_fence **)fences, cursors);
-	kvfree(cursors);
-	return merged;
-=======
 	for (i = 0; i < count; ++i)
 		if (fences[i] && dma_fence_is_container(fences[i]))
 			return merge_unwrapped(fences, count);
 	return merge_leaves(fences, count, 1);
->>>>>>> pr-3324
 }
 
 /*
