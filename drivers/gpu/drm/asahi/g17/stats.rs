@@ -87,7 +87,7 @@ impl Reader {
         let now = super::now_ns();
         let at = self.3.load(Ordering::Relaxed);
         let val = if at == 0 || now.saturating_sub(at) >= HOTSPOT_CACHE_NS {
-            let fresh = super::thermal::hotspot_temperature_mc().unwrap_or(HOTSPOT_NONE);
+            let fresh = super::thermal::measured_hotspot_temperature_mc().unwrap_or(HOTSPOT_NONE);
             self.2.store(fresh, Ordering::Relaxed);
             self.3.store(now.max(1), Ordering::Relaxed);
             fresh

@@ -456,7 +456,7 @@ static void asahi_hwmon_register(struct device *dev,
 	if (!stats->hwmon_has_power && !stats->hwmon_has_temp && !stats->hwmon_has_freq)
 		return;
 
-	hwmon = hwmon_device_register_with_info(dev, "asahi_gpu", stats,
+	hwmon = hwmon_device_register_with_info(dev, "aurora_gpu", stats,
 						&asahi_hwmon_chip,
 						stats->hwmon_has_freq ? asahi_hwmon_groups : NULL);
 	if (IS_ERR(hwmon)) {

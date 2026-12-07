@@ -152,7 +152,7 @@ mod g17 {
     mod thermal {
         use std::sync::atomic::{AtomicI32, Ordering};
         pub static HOTSPOT: AtomicI32 = AtomicI32::new(i32::MIN);
-        pub fn hotspot_temperature_mc() -> Option<i32> {
+        pub fn measured_hotspot_temperature_mc() -> Option<i32> {
             let v = HOTSPOT.load(Ordering::Relaxed);
             (v != i32::MIN).then_some(v)
         }

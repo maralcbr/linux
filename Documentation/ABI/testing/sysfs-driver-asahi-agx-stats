@@ -236,7 +236,7 @@ Description:
 		power_mw, hotspot_temperature_mc
 		           Printed only while a reading is valid. agx_stats
 		           prints unsupported otherwise, including while the
-		           reading is temporarily unavailable. The asahi_gpu
+		           reading is temporarily unavailable. The aurora_gpu
 		           hwmon device keeps the two apart: power1_input and
 		           power1_label exist only where power_mw is supported,
 		           temp1_* only on M5, and a supported attribute with
