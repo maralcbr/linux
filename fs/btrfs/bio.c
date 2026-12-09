@@ -102,6 +102,7 @@ static struct btrfs_bio *btrfs_split_bio(struct btrfs_fs_info *fs_info,
 	bbio->csum_search_commit_root = orig_bbio->csum_search_commit_root;
 	bbio->can_use_append = orig_bbio->can_use_append;
 	bbio->is_scrub = orig_bbio->is_scrub;
+	bbio->sync_read = orig_bbio->sync_read;
 	bbio->is_remap = orig_bbio->is_remap;
 
 	atomic_inc(&orig_bbio->pending_ios);
@@ -786,7 +787,8 @@ static bool btrfs_read_needs_verify(const struct btrfs_bio *bbio)
 {
 	const struct btrfs_inode *inode = bbio->inode;
 
-	return bio_op(&bbio->bio) == REQ_OP_READ && is_data_bbio(bbio) &&
+	return bbio->sync_read && bio_op(&bbio->bio) == REQ_OP_READ &&
+	       is_data_bbio(bbio) &&
 	       !bbio->is_scrub && !(inode->flags & BTRFS_INODE_NODATASUM) &&
 	       !test_bit(BTRFS_FS_STATE_NO_DATA_CSUMS,
 			 &inode->root->fs_info->fs_state);
