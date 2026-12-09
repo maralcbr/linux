@@ -535,6 +535,22 @@ static DEFINE_MUTEX(ane_t6021_fw_lock);
 static int ane_rtclient_recover(struct ane_rtclient *ane);
 static int ane_rtclient_admit(struct ane_rtclient *ane);
 
+/* H14 requests need short wakeups near the start of the wait. Back off
+ * for longer inferences. Both waits keep their original deadlines.
+ */
+static unsigned int call_poll_us = 1000;
+module_param(call_poll_us, uint, 0644);
+MODULE_PARM_DESC(call_poll_us,
+		 "Initial fast H14 acknowledgment and finish polling window in microseconds");
+
+static void ane_rtclient_poll_sleep(ktime_t tight_end)
+{
+	if (ktime_before(ktime_get(), tight_end))
+		usleep_range(1, 2);
+	else
+		usleep_range(50, 100);
+}
+
 static int ane_rtclient_legacy_exchange(struct ane_rtclient *ane,
 					struct ane_legacy_buffer *command,
 				       size_t length, u16 opcode,
@@ -847,6 +863,7 @@ static int ane_rtclient_legacy_exchange(struct ane_rtclient *ane,
 	struct ane_t6021 *a = ane->fw;
 	u64 *io, header;
 	void __iomem *ipi = ane_rtclient_doorbell(ane);
+	ktime_t tight_end = 0;
 	int result = -ETIMEDOUT;
 
 	if (!ane->held || !ane_rtclient_channels_unchanged(ane))
@@ -890,6 +907,8 @@ static int ane_rtclient_legacy_exchange(struct ane_rtclient *ane,
 	WRITE_ONCE(io[0], command->dma);
 	dma_wmb();
 	writel(BIT(ane->channels[channel].bit), ipi);
+	if (!ane->soc->platform)
+		tight_end = ktime_add_us(ktime_get(), READ_ONCE(call_poll_us));
 	while (time_before(jiffies, deadline)) {
 		u32 pending;
 
@@ -957,10 +976,10 @@ static int ane_rtclient_legacy_exchange(struct ane_rtclient *ane,
 					ane->channels[channel].slots;
 			goto out;
 		}
-		/* Fast poll: check the rings every 50 us instead of
-		 * sleeping 1-2 ms.
-		 */
-		udelay(50);
+		if (ane->soc->platform)
+			udelay(50);
+		else
+			ane_rtclient_poll_sleep(tight_end);
 	}
 	dev_info(ane->dev, "LEGACY timeout ch=%u op=%#x io=%016llx\n",
 		 channel, opcode, READ_ONCE(io[0]));
@@ -979,22 +998,6 @@ static unsigned int call_settle_us;
 module_param(call_settle_us, uint, 0644);
 MODULE_PARM_DESC(call_settle_us,
 		 "Microseconds to sleep after a CALL's finish event (default 0: the event marks the output in DRAM)");
-
-/*
- * The finish-event wait polls the coherent IO_T2H ring, so the poll cadence is
- * the whole detection lag: a uniform 50..100 us sleep adds 0..100 us of pure
- * wait to every CALL. call_poll_us is how long the head of the wait sleeps
- * only 1..2 us between looks (the real period is the hrtimer wake latency)
- * before it falls back to the 50..100 us sleep, which keeps long programs (the
- * Parakeet encoder, about 254 ms) from spending the wait on hrtimer wakeups.
- * 0 restores the uniform 50..100 us cadence. A very large value makes the
- * whole wait 1..2 us sleeps. Writable at run time (0644), so both cadences can
- * be compared in one boot.
- */
-static unsigned int call_poll_us = 1000;
-module_param(call_poll_us, uint, 0644);
-MODULE_PARM_DESC(call_poll_us,
-		 "Microseconds at the head of the CALL finish-event wait that sleep only 1..2 us between looks, then 50..100 us (default 1000; 0 = uniform 50..100 us; a very large value makes the whole wait 1..2 us sleeps)");
 
 /* trace_td: a read-only timeline of each CALL for performance work. Off
  * by default; switch it at runtime with
@@ -1333,10 +1336,7 @@ static int ane_rtclient_call_wait(struct ane_rtclient *ane,
 			 */
 			return -EPROTO;
 		}
-		if (poll_us && ktime_before(ktime_get(), tight_end))
-			usleep_range(1, 2);
-		else
-			usleep_range(50, 100);
+		ane_rtclient_poll_sleep(tight_end);
 	} while (time_before(jiffies, deadline));
 	if (atomic_read(&ane_t6021_quarantined))
 		return -EIO;
