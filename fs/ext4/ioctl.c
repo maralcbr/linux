@@ -1546,7 +1546,13 @@ static long __ext4_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	switch (cmd) {
 #ifdef CONFIG_EXT4_APPLE_ANS_LAB
 	case _IO(0xea, 0xc1):
-		return ext4_ans_lab_roundtrip(filp);
+		return ext4_ans_lab_roundtrip(filp, ANS_LAB_ROUNDTRIP, NULL);
+	case _IO(0xea, 0xc2):
+		return ext4_ans_lab_roundtrip(filp, ANS_LAB_CREATE,
+					      (void __user *)arg);
+	case _IO(0xea, 0xc3):
+		return ext4_ans_lab_roundtrip(filp, ANS_LAB_REOPEN,
+					      (void __user *)arg);
 #endif
 	case FS_IOC_GETFSMAP:
 		return ext4_ioc_getfsmap(sb, (void __user *)arg);
