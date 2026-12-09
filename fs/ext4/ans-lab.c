@@ -12,6 +12,7 @@
 #include <linux/sizes.h>
 #include <linux/uio.h>
 #include <linux/uuid.h>
+#include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include "ext4.h"
 
@@ -83,17 +84,27 @@ static int ans_lab_rw(struct file *file, int dir, loff_t pos, void *buf,
 	return ret == SZ_1M && io.submitted == SZ_1M ? 0 : -EIO;
 }
 
-static int ans_lab_start_key(struct block_device *bdev, struct blk_crypto_key *key)
+/* The test ABI contains the class-wrapped test record and its ciphertext.
+ * A reopen returns only success/failure. No decoded bytes leave the kernel.
+ */
+struct ans_lab_record {
+	u8 wrapped[APPLE_SEP_FV_MEDIA_KEY_SIZE];
+	u8 ciphertext[SZ_1M];
+};
+
+static int ans_lab_start_key(struct block_device *bdev, struct blk_crypto_key *key,
+			     u8 record[APPLE_SEP_FV_MEDIA_KEY_SIZE], bool create)
 {
 	struct apple_sep_fv_key ctx = {};
-	u8 record[APPLE_SEP_FV_MEDIA_KEY_SIZE] = {};
 	uuid_t uuid;
-	int err;
+	int err = 0;
 
-	uuid_gen(&uuid);
-	err = apple_sep_fv_new_media_key(uuid.b, record);
+	if (create) {
+		uuid_gen(&uuid);
+		err = apple_sep_fv_new_media_key(uuid.b, record);
+	}
 	if (!err)
-		err = apple_sep_fv_unwrap_media_key(record, sizeof(record),
+		err = apple_sep_fv_unwrap_media_key(record, APPLE_SEP_FV_MEDIA_KEY_SIZE,
 						    APPLE_SEP_FV_MEDIA_KEY_CLASS, &ctx);
 	if (!err)
 		err = blk_crypto_init_key(key, ctx.opaque, sizeof(ctx.opaque),
@@ -101,7 +112,6 @@ static int ans_lab_start_key(struct block_device *bdev, struct blk_crypto_key *k
 					  BLK_ENCRYPTION_MODE_AES_256_XTS, sizeof(u64),
 					  SZ_4K, BLK_CRYPTO_CFG_ALLOW_HW);
 	memzero_explicit(&ctx, sizeof(ctx));
-	memzero_explicit(record, sizeof(record));
 	if (err)
 		return err;
 	return blk_crypto_start_using_key(bdev, key);
@@ -117,10 +127,13 @@ static bool units_differ(const u8 *a, const u8 *b)
 	return true;
 }
 
-static int ans_lab_check(struct file *file)
+static int ans_lab_check(struct file *file, enum ext4_ans_lab_phase phase,
+			 struct ans_lab_record __user *packet)
 {
 	struct inode *inode = file_inode(file);
 	struct blk_crypto_key key;
+	u8 record[APPLE_SEP_FV_MEDIA_KEY_SIZE] = {};
+	size_t i;
 	void *plain, *cipher, *result;
 	const u64 dun = 0x100012345ULL;
 	loff_t pos = 0;
@@ -157,11 +170,34 @@ static int ans_lab_check(struct file *file)
 		err = -EOPNOTSUPP;
 		goto out;
 	}
-	err = ans_lab_start_key(inode->i_sb->s_bdev, &key);
+	if (phase == ANS_LAB_REOPEN &&
+	    (copy_from_user(record, packet->wrapped, sizeof(record)) ||
+	     copy_from_user(cipher, packet->ciphertext, SZ_1M))) {
+		err = -EFAULT;
+		goto out_key;
+	}
+	err = ans_lab_start_key(inode->i_sb->s_bdev, &key, record,
+				phase != ANS_LAB_REOPEN);
 	pr_info("ext4 ANS fixture: start key returned %d\n", err);
 	if (err)
 		goto out_key;
-	get_random_bytes(plain, SZ_1M);
+	if (phase == ANS_LAB_ROUNDTRIP) {
+		get_random_bytes(plain, SZ_1M);
+	} else {
+		/* Public known plaintext. Vary both the unit and byte position. */
+		for (i = 0; i < SZ_1M; i++)
+			((u8 *)plain)[i] = (i ^ (i >> 8) ^ (i >> 12)) & 0xff;
+	}
+	if (phase == ANS_LAB_REOPEN) {
+		err = ans_lab_rw(file, ITER_SOURCE, 3 * SZ_1M, cipher, NULL, 0);
+		if (!err)
+			err = vfs_fsync(file, 0);
+		if (!err)
+			err = ans_lab_rw(file, ITER_DEST, 3 * SZ_1M, result, &key, dun);
+		if (!err && memcmp(plain, result, SZ_1M))
+			err = -EBADMSG;
+		goto evict;
+	}
 
 	err = ans_lab_rw(file, ITER_SOURCE, SZ_1M, plain, &key, dun);
 	if (!err)
@@ -194,8 +230,14 @@ static int ans_lab_check(struct file *file)
 		err = ans_lab_rw(file, ITER_DEST, 3 * SZ_1M, result, &key, dun);
 	if (!err && memcmp(plain, result, SZ_1M))
 		err = -EBADMSG;
+	if (!err && phase == ANS_LAB_CREATE &&
+	    (copy_to_user(packet->wrapped, record, sizeof(record)) ||
+	     copy_to_user(packet->ciphertext, cipher, SZ_1M)))
+		err = -EFAULT;
+evict:
 	blk_crypto_evict_key(inode->i_sb->s_bdev, &key);
 out_key:
+	memzero_explicit(record, sizeof(record));
 	memzero_explicit(&key, sizeof(key));
 out:
 	vfree(result);
@@ -207,7 +249,8 @@ out:
 /* A directory selects the mount. Only an unlinked kernel-owned file ever
  * sees the test key or test data; its descriptor never enters a file table.
  */
-long ext4_ans_lab_roundtrip(struct file *parent)
+long ext4_ans_lab_roundtrip(struct file *parent, enum ext4_ans_lab_phase phase,
+			    void __user *arg)
 {
 	struct file *file;
 	int err;
@@ -227,7 +270,7 @@ long ext4_ans_lab_roundtrip(struct file *parent)
 		pr_info("ext4 ANS fixture: tmpfile returned %ld\n", PTR_ERR(file));
 		return PTR_ERR(file);
 	}
-	err = ans_lab_check(file);
+	err = ans_lab_check(file, phase, arg);
 	pr_info("ext4 ANS fixture: completed with %d\n", err);
 	fput(file);
 	return err;
