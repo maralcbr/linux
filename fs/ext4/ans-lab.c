@@ -76,6 +76,8 @@ static int ans_lab_rw(struct file *file, int dir, loff_t pos, void *buf,
 	inode_unlock(inode);
 	if (dir == ITER_SOURCE)
 		file_end_write(file);
+	pr_info("ext4 ANS fixture: %s at %lld DUN %llx completed %zd bytes, submitted %zu\n",
+		dir == ITER_SOURCE ? "write" : "read", pos, first_dun, ret, io.submitted);
 	if (ret < 0)
 		return ret;
 	return ret == SZ_1M && io.submitted == SZ_1M ? 0 : -EIO;
@@ -125,7 +127,9 @@ static int ans_lab_check(struct file *file)
 	ssize_t written;
 	int err;
 
-	if (inode->i_nlink || (inode_state_read_once(inode) & I_LINKABLE) ||
+	pr_info("ext4 ANS fixture: private inode mode %o links %u DIO alignment %u\n",
+		inode->i_mode, inode->i_nlink, ext4_dio_alignment(inode));
+	if (!S_ISREG(inode->i_mode) || inode->i_nlink || (inode_state_read_once(inode) & I_LINKABLE) ||
 	    IS_ENCRYPTED(inode) || IS_DAX(inode) || IS_VERITY(inode) ||
 	    IS_IMMUTABLE(inode) || IS_APPEND(inode) || !ext4_dio_alignment(inode))
 		return -EOPNOTSUPP;
@@ -147,11 +151,14 @@ static int ans_lab_check(struct file *file)
 	err = vfs_fsync(file, 0);
 	if (err)
 		goto out;
+	pr_info("ext4 ANS fixture: initialized and synced, cached pages %lu\n",
+		file->f_mapping->nrpages);
 	if (file->f_mapping->nrpages) {
 		err = -EOPNOTSUPP;
 		goto out;
 	}
 	err = ans_lab_start_key(inode->i_sb->s_bdev, &key);
+	pr_info("ext4 ANS fixture: start key returned %d\n", err);
 	if (err)
 		goto out_key;
 	get_random_bytes(plain, SZ_1M);
@@ -212,13 +219,16 @@ long ext4_ans_lab_roundtrip(struct file *parent)
 	err = mnt_want_write(parent->f_path.mnt);
 	if (err)
 		return err;
-	file = kernel_tmpfile_open(file_mnt_idmap(parent), &parent->f_path, 0600,
+	file = kernel_tmpfile_open(file_mnt_idmap(parent), &parent->f_path, S_IFREG | 0600,
 				   O_TMPFILE | O_EXCL | O_RDWR | O_DIRECT,
 				   current_cred());
 	mnt_drop_write(parent->f_path.mnt);
-	if (IS_ERR(file))
+	if (IS_ERR(file)) {
+		pr_info("ext4 ANS fixture: tmpfile returned %ld\n", PTR_ERR(file));
 		return PTR_ERR(file);
+	}
 	err = ans_lab_check(file);
+	pr_info("ext4 ANS fixture: completed with %d\n", err);
 	fput(file);
 	return err;
 }
