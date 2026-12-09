@@ -2,6 +2,8 @@
 /* Private hardware experiment. All transfers use ext4's own direct-I/O map. */
 #include <linux/apple-sep-fv.h>
 #include <linux/bio.h>
+#include <linux/file.h>
+#include <linux/mount.h>
 #include <linux/blk-crypto.h>
 #include <linux/capability.h>
 #include <linux/fs.h>
@@ -49,7 +51,7 @@ static const struct iomap_dio_ops ans_lab_ops = {
 	.submit_io = ans_lab_submit,
 };
 
-/* The harness fully initializes this unnamed file before entering the ioctl.
+/* The kernel initializes its private file through ordinary ext4 writes.
  * Require ordinary mapped overwrites; extending or converting extents would
  * need the distribution filesystem's end-io callbacks.
  */
@@ -103,25 +105,30 @@ static int ans_lab_start_key(struct block_device *bdev, struct blk_crypto_key *k
 	return blk_crypto_start_using_key(bdev, key);
 }
 
-/* A closed test, with no caller-chosen offsets, data, keys or descriptors.
- * Requiring O_EXCL with O_TMPFILE prevents linking the test inode later.
- */
-long ext4_ans_lab_roundtrip(struct file *file)
+static bool units_differ(const u8 *a, const u8 *b)
+{
+	size_t off;
+
+	for (off = 0; off < SZ_1M; off += SZ_4K)
+		if (!memcmp(a + off, b + off, SZ_4K))
+			return false;
+	return true;
+}
+
+static int ans_lab_check(struct file *file)
 {
 	struct inode *inode = file_inode(file);
-	const unsigned int flags = __O_TMPFILE | O_DIRECT;
 	struct blk_crypto_key key;
 	void *plain, *cipher, *result;
 	const u64 dun = 0x100012345ULL;
+	loff_t pos = 0;
+	ssize_t written;
 	int err;
 
-	if (!capable(CAP_SYS_ADMIN) || (file->f_flags & flags) != flags ||
-	    !(file->f_mode & FMODE_WRITE) || !(file->f_mode & FMODE_READ) ||
-	    !S_ISREG(inode->i_mode) || inode->i_nlink ||
-	    (inode_state_read_once(inode) & I_LINKABLE) ||
-	    i_size_read(inode) != SZ_4M || IS_ENCRYPTED(inode) ||
-	    IS_DAX(inode) || IS_VERITY(inode) || file->f_mapping->nrpages)
-		return -EINVAL;
+	if (inode->i_nlink || (inode_state_read_once(inode) & I_LINKABLE) ||
+	    IS_ENCRYPTED(inode) || IS_DAX(inode) || IS_VERITY(inode) ||
+	    IS_IMMUTABLE(inode) || IS_APPEND(inode) || !ext4_dio_alignment(inode))
+		return -EOPNOTSUPP;
 
 	plain = vzalloc(SZ_1M);
 	cipher = vzalloc(SZ_1M);
@@ -129,6 +136,21 @@ long ext4_ans_lab_roundtrip(struct file *file)
 	err = -ENOMEM;
 	if (!plain || !cipher || !result)
 		goto out;
+	/* No user can duplicate, reopen, map or truncate this private file. */
+	while (pos < SZ_4M) {
+		written = kernel_write(file, plain, SZ_1M, &pos);
+		if (written != SZ_1M) {
+			err = written < 0 ? written : -EIO;
+			goto out;
+		}
+	}
+	err = vfs_fsync(file, 0);
+	if (err)
+		goto out;
+	if (file->f_mapping->nrpages) {
+		err = -EOPNOTSUPP;
+		goto out;
+	}
 	err = ans_lab_start_key(inode->i_sb->s_bdev, &key);
 	if (err)
 		goto out_key;
@@ -139,7 +161,7 @@ long ext4_ans_lab_roundtrip(struct file *file)
 		err = vfs_fsync(file, 0);
 	if (!err)
 		err = ans_lab_rw(file, ITER_DEST, SZ_1M, cipher, NULL, 0);
-	if (!err && !memcmp(plain, cipher, SZ_1M))
+	if (!err && !units_differ(plain, cipher))
 		err = -EBADMSG;
 	if (!err)
 		err = ans_lab_rw(file, ITER_DEST, SZ_1M, result, &key, dun);
@@ -147,7 +169,11 @@ long ext4_ans_lab_roundtrip(struct file *file)
 		err = -EBADMSG;
 	if (!err)
 		err = ans_lab_rw(file, ITER_DEST, SZ_1M, result, &key, dun + 1);
-	if (!err && !memcmp(plain, result, SZ_1M))
+	if (!err && !units_differ(plain, result))
+		err = -EBADMSG;
+	if (!err)
+		err = ans_lab_rw(file, ITER_DEST, SZ_1M, result, &key, dun ^ BIT_ULL(32));
+	if (!err && !units_differ(plain, result))
 		err = -EBADMSG;
 	if (!err)
 		err = ans_lab_rw(file, ITER_SOURCE, 3 * SZ_1M, cipher, NULL, 0);
@@ -164,5 +190,31 @@ out:
 	vfree(result);
 	vfree(cipher);
 	vfree(plain);
+	return err;
+}
+
+/* A directory selects the mount. Only an unlinked kernel-owned file ever
+ * sees the test key or test data; its descriptor never enters a file table.
+ */
+long ext4_ans_lab_roundtrip(struct file *parent)
+{
+	struct file *file;
+	int err;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!S_ISDIR(file_inode(parent)->i_mode))
+		return -ENOTDIR;
+	err = mnt_want_write(parent->f_path.mnt);
+	if (err)
+		return err;
+	file = kernel_tmpfile_open(file_mnt_idmap(parent), &parent->f_path, 0600,
+				   O_TMPFILE | O_EXCL | O_RDWR | O_DIRECT,
+				   current_cred());
+	mnt_drop_write(parent->f_path.mnt);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+	err = ans_lab_check(file);
+	fput(file);
 	return err;
 }
