@@ -972,6 +972,21 @@ static blk_status_t apple_nvme_setup_prp_simple(struct apple_nvme *anv,
 	return BLK_STS_OK;
 }
 
+/* Private maclab build. Count only foreground reads issued by the probe.
+ * Timing comparisons use the original patch without these counters.
+ */
+static atomic64_t lab_prp_legacy, lab_prp_added, lab_prp_single_sg, lab_prp_multi;
+
+static int lab_prp_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%lld %lld %lld %lld\n",
+			  atomic64_read(&lab_prp_legacy), atomic64_read(&lab_prp_added),
+			  atomic64_read(&lab_prp_single_sg), atomic64_read(&lab_prp_multi));
+}
+
+static const struct kernel_param_ops lab_prp_ops = { .get = lab_prp_get };
+module_param_cb(lab_prp_counts, &lab_prp_ops, NULL, 0400);
+
 static blk_status_t apple_nvme_map_data(struct apple_nvme *anv,
 					struct request *req,
 					struct nvme_command *cmnd)
@@ -979,15 +994,28 @@ static blk_status_t apple_nvme_map_data(struct apple_nvme *anv,
 	struct apple_nvme_iod *iod = blk_mq_rq_to_pdu(req);
 	blk_status_t ret = BLK_STS_RESOURCE;
 	int nr_mapped;
+	bool observe = req_op(req) == REQ_OP_READ &&
+		       !strcmp(current->comm, "maclab-prp");
 
 	if (blk_rq_nr_phys_segments(req) == 1) {
 		struct bio_vec bv = req_bvec(req);
 		unsigned int offset = bv.bv_offset & (NVME_CTRL_PAGE_SIZE - 1);
 
 		if (!is_zone_device_page(bv.bv_page) &&
-		    offset + bv.bv_len <= NVME_CTRL_PAGE_SIZE * 2)
+		    offset + bv.bv_len <= NVME_CTRL_PAGE_SIZE * 2) {
+			if (observe) {
+				if (bv.bv_offset + bv.bv_len <= NVME_CTRL_PAGE_SIZE * 2)
+					atomic64_inc(&lab_prp_legacy);
+				else
+					atomic64_inc(&lab_prp_added);
+			}
 			return apple_nvme_setup_prp_simple(anv, req, &cmnd->rw,
 							   &bv);
+		}
+		if (observe)
+			atomic64_inc(&lab_prp_single_sg);
+	} else if (observe) {
+		atomic64_inc(&lab_prp_multi);
 	}
 
 	iod->dma_len = 0;
