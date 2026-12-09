@@ -3,7 +3,9 @@
  * Copyright 2024 Google LLC
  */
 
+#include <linux/apple-sep-fv.h>
 #include <linux/blk-crypto.h>
+#include <linux/uuid.h>
 #include <linux/ctype.h>
 #include <linux/device-mapper.h>
 #include <linux/hex.h>
@@ -48,6 +50,7 @@ struct inlinecrypt_ctx {
 	enum blk_crypto_key_type key_type;
 	struct blk_crypto_key key;
 	u64 max_dun;
+	bool probe_media_key;
 };
 
 static const struct dm_inlinecrypt_cipher *
@@ -301,6 +304,33 @@ static int inlinecrypt_ctr_optional(struct dm_target *ti,
 }
 
 /*
+ * Lab-only read probe. A media key has no persistent SEP volume registration.
+ * Never hand its wrapped record or controller context to userspace.
+ */
+static int new_probe_media_key(u8 *key_bytes)
+{
+#if IS_REACHABLE(CONFIG_APPLE_SEP_FV_INTERFACE)
+	struct apple_sep_fv_key key = {};
+	u8 record[APPLE_SEP_FV_MEDIA_KEY_SIZE] = {};
+	uuid_t uuid;
+	int err;
+
+	uuid_gen(&uuid);
+	err = apple_sep_fv_new_media_key(uuid.b, record);
+	if (!err)
+		err = apple_sep_fv_unwrap_media_key(record, sizeof(record),
+						    APPLE_SEP_FV_MEDIA_KEY_CLASS, &key);
+	if (!err)
+		memcpy(key_bytes, key.opaque, sizeof(key.opaque));
+	memzero_explicit(&key, sizeof(key));
+	memzero_explicit(record, sizeof(record));
+	return err;
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+/*
  * Construct an inlinecrypt mapping:
  * <cipher> [<key>|:<key_size>:<logon>:<key_description>] <iv_offset> <dev_path> <start>
  *
@@ -344,17 +374,27 @@ static int inlinecrypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	}
 
 	/* <key> */
-	err = get_key_size(&argv[1]);
-	if (err < 0) {
-		ti->error = "Cannot parse key size";
-		goto bad;
-	}
-	ctx->key_size = err;
+	ctx->probe_media_key = !strcmp(argv[1], "maclab-ephemeral");
+	if (ctx->probe_media_key) {
+		if (dm_table_get_mode(ti->table) & BLK_OPEN_WRITE) {
+			ti->error = "The ephemeral media probe is read-only";
+			err = -EROFS;
+			goto bad;
+		}
+		ctx->key_size = APPLE_SEP_FV_OPAQUE_KEY_SIZE;
+	} else {
+		err = get_key_size(&argv[1]);
+		if (err < 0) {
+			ti->error = "Cannot parse key size";
+			goto bad;
+		}
+		ctx->key_size = err;
 
-	err = inlinecrypt_get_key(argv[1], key_bytes, ctx->key_size);
-	if (err) {
-		ti->error = "Malformed key string";
-		goto bad;
+		err = inlinecrypt_get_key(argv[1], key_bytes, ctx->key_size);
+		if (err) {
+			ti->error = "Malformed key string";
+			goto bad;
+		}
 	}
 
 	/* <iv_offset> */
@@ -404,6 +444,20 @@ static int inlinecrypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	ctx->max_dun = (ctx->iv_offset + ti->len - 1) >>
 		       (ctx->sector_bits - SECTOR_SHIFT);
 	dun_bytes = DIV_ROUND_UP(fls64(ctx->max_dun), 8);
+
+	if (ctx->probe_media_key) {
+		if (ctx->key_type != BLK_CRYPTO_KEY_TYPE_HW_WRAPPED ||
+		    ctx->sector_size != 4096 || ti->num_discard_bios) {
+			ti->error = "The probe requires wrapped 4 KiB units without discard";
+			err = -EINVAL;
+			goto bad;
+		}
+		err = new_probe_media_key(key_bytes);
+		if (err) {
+			ti->error = "Could not prepare disposable SEP media key";
+			goto bad;
+		}
+	}
 
 	err = blk_crypto_init_key(&ctx->key, key_bytes, ctx->key_size,
 				  ctx->key_type, cipher->mode_num,
@@ -517,6 +571,11 @@ static void inlinecrypt_status(struct dm_target *ti, status_type_t type,
 		break;
 
 	case STATUSTYPE_TABLE:
+		if (ctx->probe_media_key) {
+			DMEMIT("%s maclab-ephemeral %llu %s %llu 3 sector_size:4096 iv_large_sectors keytype:hw-wrapped",
+			       ctx->cipher_string, ctx->iv_offset, ctx->dev->name, ctx->start);
+			break;
+		}
 		/*
 		 * Warning: like dm-crypt, dm-inlinecrypt includes the key in
 		 * the returned table.  Userspace is responsible for redacting
