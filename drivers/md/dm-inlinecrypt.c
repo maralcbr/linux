@@ -492,6 +492,9 @@ static int inlinecrypt_map(struct dm_target *ti, struct bio *bio)
 	sector_t sector_in_target;
 	u64 dun[BLK_CRYPTO_DUN_ARRAY_SIZE] = {};
 
+	if (ctx->probe_media_key && bio_op(bio) != REQ_OP_READ)
+		return DM_MAPIO_KILL;
+
 	bio_set_dev(bio, ctx->dev->bdev);
 
 	/*
@@ -607,6 +610,9 @@ static int inlinecrypt_prepare_ioctl(struct dm_target *ti,
 {
 	const struct inlinecrypt_ctx *ctx = ti->private;
 	const struct dm_dev *dev = ctx->dev;
+
+	if (ctx->probe_media_key)
+		return -ENOTTY;
 
 	*bdev = dev->bdev;
 
