@@ -4,6 +4,7 @@
  * Copyright (C) 2022 Christoph Hellwig.
  */
 
+#include <linux/moduleparam.h>
 #include <linux/blk_types.h>
 #include <linux/bio.h>
 #include "bio.h"
@@ -780,7 +781,10 @@ static u64 btrfs_append_map_length(struct btrfs_bio *bbio, u64 map_length)
  * overlaps the transfer instead of following it.  256K keeps the per-part
  * cost (one split and one checksum lookup) small next to the transfer.
  */
-#define BTRFS_VERIFY_READ_PART		SZ_256K
+static unsigned int verify_read_part_kb;
+module_param_named(verify_read_part_kb, verify_read_part_kb, uint, 0600);
+MODULE_PARM_DESC(verify_read_part_kb,
+                 "Lab comparison of checksum-read sizes in KiB (128, 256, 512; other values disable)");
 
 static bool btrfs_read_needs_verify(const struct btrfs_bio *bbio)
 {
@@ -832,8 +836,12 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 	map_length = min(map_length, length);
 	if (bbio->can_use_append)
 		map_length = btrfs_append_map_length(bbio, map_length);
-	if (btrfs_read_needs_verify(bbio))
-		map_length = min_t(u64, map_length, BTRFS_VERIFY_READ_PART);
+	if (btrfs_read_needs_verify(bbio)) {
+		unsigned int part = READ_ONCE(verify_read_part_kb);
+
+		if (part == 128 || part == 256 || part == 512)
+			map_length = min_t(u64, map_length, part * SZ_1K);
+	}
 
 	if (map_length < length) {
 		struct btrfs_bio *split;
