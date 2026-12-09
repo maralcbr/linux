@@ -186,6 +186,14 @@ Module parameters::
       fit the actual workload.
 
 
+   apple_bulk_writes
+      On MacBookPro18,3 (J314s) and Mac14,6 (J416c), encrypt regular writes
+      of 64 KiB or larger in the submitting task when the backing device is
+      the internal Apple ANS2 SSD. This applies to synchronous AES-XTS with
+      plain64 IVs and 512-byte encryption sectors. Small writes keep using
+      the workqueue. Set this boolean to N to disable the automatic policy.
+      Explicit no_write_workqueue mappings retain their own queue policy.
+
 Example scripts
 ===============
 LUKS (Linux Unified Key Setup) is now the preferred way to set up disk
