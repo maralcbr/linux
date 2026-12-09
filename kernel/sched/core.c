@@ -1993,6 +1993,15 @@ static unsigned int uclamp_scope_set(unsigned int value, bool raise)
 	return previous;
 }
 
+/*
+ * Prepare for first use outside locks that nest inside CPU hotplug. Once
+ * enabled, a worker can enter the scope without taking the hotplug lock.
+ */
+void sched_util_min_scope_prepare(void)
+{
+	static_branch_enable(&sched_uclamp_used);
+}
+
 /**
  * sched_util_min_scope_enter - request a temporary current-task capacity floor
  * @value: capacity hint, 0..1024, subject to user, cgroup and system caps

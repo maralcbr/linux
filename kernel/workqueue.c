@@ -3506,6 +3506,11 @@ static int worker_thread(void *__worker)
 {
 	struct worker *worker = __worker;
 	struct worker_pool *pool = worker->pool;
+	unsigned int previous = 0;
+
+	/* Set the pool hint in the worker's context before processing work. */
+	if (pool->attrs->util_min)
+		previous = sched_util_min_scope_enter(pool->attrs->util_min);
 
 	/* tell the scheduler that this is a workqueue worker */
 	set_pf_worker(true);
@@ -3516,6 +3521,8 @@ woke_up:
 	if (unlikely(worker->flags & WORKER_DIE)) {
 		raw_spin_unlock_irq(&pool->lock);
 		set_pf_worker(false);
+		if (pool->attrs->util_min)
+			sched_util_min_scope_exit(previous);
 		/*
 		 * The worker is dead and PF_WQ_WORKER is cleared, worker->pool
 		 * shouldn't be accessed, reset it to NULL in case otherwise.
@@ -4855,6 +4862,7 @@ static void copy_workqueue_attrs(struct workqueue_attrs *to,
 				 const struct workqueue_attrs *from)
 {
 	to->nice = from->nice;
+	to->util_min = from->util_min;
 	cpumask_copy(to->cpumask, from->cpumask);
 	cpumask_copy(to->__pod_cpumask, from->__pod_cpumask);
 	to->affn_strict = from->affn_strict;
@@ -4885,7 +4893,7 @@ static u32 wqattrs_hash(const struct workqueue_attrs *attrs)
 {
 	u32 hash = 0;
 
-	hash = jhash_1word(attrs->nice, hash);
+	hash = jhash_2words(attrs->nice, attrs->util_min, hash);
 	hash = jhash_1word(attrs->affn_strict, hash);
 	hash = jhash(cpumask_bits(attrs->__pod_cpumask),
 		     BITS_TO_LONGS(nr_cpumask_bits) * sizeof(long), hash);
@@ -4899,7 +4907,7 @@ static u32 wqattrs_hash(const struct workqueue_attrs *attrs)
 static bool wqattrs_equal(const struct workqueue_attrs *a,
 			  const struct workqueue_attrs *b)
 {
-	if (a->nice != b->nice)
+	if (a->nice != b->nice || a->util_min != b->util_min)
 		return false;
 	if (a->affn_strict != b->affn_strict)
 		return false;
@@ -5581,6 +5589,11 @@ static int apply_workqueue_attrs_locked(struct workqueue_struct *wq,
 	if (WARN_ON(!(wq->flags & WQ_UNBOUND)))
 		return -EINVAL;
 
+	if (attrs->util_min > SCHED_CAPACITY_SCALE)
+		return -EINVAL;
+	if (!IS_ENABLED(CONFIG_UCLAMP_TASK) && attrs->util_min)
+		return -EOPNOTSUPP;
+
 	ctx = apply_wqattrs_prepare(wq, attrs, wq_unbound_cpumask);
 	if (IS_ERR(ctx))
 		return PTR_ERR(ctx);
@@ -5603,7 +5616,8 @@ static int apply_workqueue_attrs_locked(struct workqueue_struct *wq,
  * in-flight work items finish. Note that a work item which repeatedly requeues
  * itself back-to-back will stay on its current pwq.
  *
- * Performs GFP_KERNEL allocations.
+ * Performs GFP_KERNEL allocations. A nonzero utilization hint may take
+ * the CPU hotplug read lock before the workqueue pool mutex.
  *
  * Return: 0 on success and -errno on failure.
  */
@@ -5612,6 +5626,8 @@ int apply_workqueue_attrs(struct workqueue_struct *wq,
 {
 	int ret;
 
+	if (attrs->util_min && attrs->util_min <= SCHED_CAPACITY_SCALE)
+		sched_util_min_scope_prepare();
 	mutex_lock(&wq_pool_mutex);
 	ret = apply_workqueue_attrs_locked(wq, attrs);
 	mutex_unlock(&wq_pool_mutex);
@@ -7459,6 +7475,52 @@ out_unlock:
 	return ret ?: count;
 }
 
+#ifdef CONFIG_UCLAMP_TASK
+static ssize_t wq_util_min_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct workqueue_struct *wq = dev_to_wq(dev);
+	unsigned int util_min;
+
+	mutex_lock(&wq->mutex);
+	util_min = wq->attrs->util_min;
+	mutex_unlock(&wq->mutex);
+
+	return sysfs_emit(buf, "%u\n", util_min);
+}
+
+static ssize_t wq_util_min_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct workqueue_struct *wq = dev_to_wq(dev);
+	struct workqueue_attrs *attrs;
+	unsigned int util_min;
+	int ret;
+
+	if (memchr(buf, 0, count))
+		return -EINVAL;
+	ret = kstrtouint(buf, 10, &util_min);
+	if (ret)
+		return ret;
+	if (util_min > SCHED_CAPACITY_SCALE)
+		return -EINVAL;
+
+	if (util_min)
+		sched_util_min_scope_prepare();
+	mutex_lock(&wq_pool_mutex);
+	attrs = wq_sysfs_prep_attrs(wq);
+	ret = -ENOMEM;
+	if (attrs) {
+		attrs->util_min = util_min;
+		ret = apply_workqueue_attrs_locked(wq, attrs);
+	}
+	mutex_unlock(&wq_pool_mutex);
+	free_workqueue_attrs(attrs);
+	return ret ?: count;
+}
+#endif
+
 static ssize_t wq_cpumask_show(struct device *dev,
 			       struct device_attribute *attr, char *buf)
 {
@@ -7571,6 +7633,9 @@ static ssize_t wq_affinity_strict_store(struct device *dev,
 
 static struct device_attribute wq_sysfs_unbound_attrs[] = {
 	__ATTR(nice, 0644, wq_nice_show, wq_nice_store),
+#ifdef CONFIG_UCLAMP_TASK
+	__ATTR(util_min, 0644, wq_util_min_show, wq_util_min_store),
+#endif
 	__ATTR(cpumask, 0644, wq_cpumask_show, wq_cpumask_store),
 	__ATTR(affinity_scope, 0644, wq_affn_scope_show, wq_affn_scope_store),
 	__ATTR(affinity_strict, 0644, wq_affinity_strict_show, wq_affinity_strict_store),
