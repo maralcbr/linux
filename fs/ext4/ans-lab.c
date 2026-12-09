@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Private hardware experiment. All transfers use ext4's own direct-I/O map. */
+#include <crypto/sha2.h>
 #include <linux/apple-sep-fv.h>
 #include <linux/bio.h>
 #include <linux/file.h>
@@ -86,12 +87,38 @@ static int ans_lab_rw(struct file *file, int dir, loff_t pos, void *buf,
 }
 
 /* The test ABI contains the class-wrapped test record and its ciphertext.
- * A reopen returns only success/failure. No decoded bytes leave the kernel.
+ * A successful full-data check also returns a salted digest of the bytes
+ * copied into the ANS command. No decoded key bytes leave the kernel.
  */
 struct ans_lab_record {
 	u8 wrapped[APPLE_SEP_FV_MEDIA_KEY_SIZE];
 	u8 ciphertext[SZ_1M];
+	u8 salt[32];
+	u8 commitment[SHA256_DIGEST_SIZE];
 };
+
+/* Hash exactly the key bytes included in apple_nvme_setup_tcb(). */
+static int ans_lab_commitment(struct ans_lab_record __user *packet,
+			      const struct blk_crypto_key *key)
+{
+	struct sha256_ctx hash;
+	u8 digest[SHA256_DIGEST_SIZE], salt[32];
+	int err;
+
+	if (key->size != 64)
+		return -EINVAL;
+	if (copy_from_user(salt, packet->salt, sizeof(salt)))
+		return -EFAULT;
+	sha256_init(&hash);
+	sha256_update(&hash, salt, sizeof(salt));
+	sha256_update(&hash, key->bytes, 4);
+	sha256_update(&hash, key->bytes + 16, 48);
+	sha256_final(&hash, digest);
+	err = copy_to_user(packet->commitment, digest, sizeof(digest)) ? -EFAULT : 0;
+	memzero_explicit(digest, sizeof(digest));
+	memzero_explicit(&hash, sizeof(hash));
+	return err;
+}
 
 static int ans_lab_start_key(struct block_device *bdev, struct blk_crypto_key *key,
 			     u8 record[APPLE_SEP_FV_MEDIA_KEY_SIZE], bool create)
@@ -236,6 +263,8 @@ static int ans_lab_check(struct file *file, enum ext4_ans_lab_phase phase,
 	     copy_to_user(packet->ciphertext, cipher, SZ_1M)))
 		err = -EFAULT;
 evict:
+	if (!err && phase != ANS_LAB_ROUNDTRIP)
+		err = ans_lab_commitment(packet, &key);
 	blk_crypto_evict_key(inode->i_sb->s_bdev, &key);
 out_key:
 	memzero_explicit(record, sizeof(record));
