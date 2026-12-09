@@ -152,6 +152,12 @@ struct workqueue_attrs {
 	int nice;
 
 	/**
+	 * @util_min: minimum scheduler utilization for ordinary unbound workers,
+	 * in scheduler capacity units. Zero preserves the inherited clamp.
+	 */
+	unsigned int util_min;
+
+	/**
 	 * @cpumask: allowed CPUs
 	 *
 	 * Work items in this workqueue are affine to these CPUs and not allowed

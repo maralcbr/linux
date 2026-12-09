@@ -1,0 +1,13 @@
+What:		/sys/bus/workqueue/devices/<workqueue>/util_min
+Date:		December 2026
+Contact:	linux-kernel@vger.kernel.org
+Description:
+		Minimum scheduler utilization requested for ordinary workers
+		servicing this unbound workqueue. Values range from 0 (the
+		default) to 1024 (full CPU capacity). Available with
+		CONFIG_UCLAMP_TASK on queues that expose unbound attributes.
+		Task, cgroup and system utilization caps still apply.
+		Queues with different values use separate pools. As with nice
+		or affinity, work already queued may finish on the old pool.
+		A workqueue's dedicated memory-reclaim rescuer keeps its normal
+		scheduling parameters. Writing zero restores the default.
