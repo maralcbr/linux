@@ -10,6 +10,7 @@
 #include <linux/iomap.h>
 #include <linux/random.h>
 #include <linux/sizes.h>
+#include <linux/slab.h>
 #include <linux/uio.h>
 #include <linux/uuid.h>
 #include <linux/uaccess.h>
@@ -240,9 +241,9 @@ out_key:
 	memzero_explicit(record, sizeof(record));
 	memzero_explicit(&key, sizeof(key));
 out:
-	vfree(result);
-	vfree(cipher);
-	vfree(plain);
+	kvfree_sensitive(result, SZ_1M);
+	kvfree_sensitive(cipher, SZ_1M);
+	kvfree_sensitive(plain, SZ_1M);
 	return err;
 }
 
