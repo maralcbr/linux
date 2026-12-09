@@ -972,10 +972,13 @@ static blk_status_t apple_nvme_setup_prp_simple(struct apple_nvme *anv,
 	return BLK_STS_OK;
 }
 
-/* Private maclab build. Count only foreground reads issued by the probe.
+/* Private maclab build. Count reads in the selected partition range.
  * Timing comparisons use the original patch without these counters.
  */
 static atomic64_t lab_prp_legacy, lab_prp_added, lab_prp_single_sg, lab_prp_multi;
+static unsigned long lab_prp_first_sector, lab_prp_end_sector;
+module_param(lab_prp_first_sector, ulong, 0600);
+module_param(lab_prp_end_sector, ulong, 0600);
 
 static int lab_prp_get(char *buf, const struct kernel_param *kp)
 {
@@ -995,7 +998,8 @@ static blk_status_t apple_nvme_map_data(struct apple_nvme *anv,
 	blk_status_t ret = BLK_STS_RESOURCE;
 	int nr_mapped;
 	bool observe = req_op(req) == REQ_OP_READ &&
-		       !strcmp(current->comm, "maclab-prp");
+		       blk_rq_pos(req) >= READ_ONCE(lab_prp_first_sector) &&
+		       blk_rq_pos(req) < READ_ONCE(lab_prp_end_sector);
 
 	if (blk_rq_nr_phys_segments(req) == 1) {
 		struct bio_vec bv = req_bvec(req);
