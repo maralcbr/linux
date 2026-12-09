@@ -492,7 +492,10 @@ static int btrfs_dio_iomap_begin(struct inode *inode, loff_t start,
 		}
 	}
 
-	memset(dio_data, 0, sizeof(*dio_data));
+	/* Clear the per-extent state, keeping the completion mode of the read. */
+	*dio_data = (struct btrfs_dio_data) {
+		.sync_read = dio_data->sync_read,
+	};
 
 	/*
 	 * We always try to allocate data space and must do it before locking
