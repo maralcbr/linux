@@ -167,12 +167,16 @@ static int ans_lab_check(struct file *file)
 		err = ans_lab_rw(file, ITER_DEST, SZ_1M, result, &key, dun);
 	if (!err && memcmp(plain, result, SZ_1M))
 		err = -EBADMSG;
-	if (!err)
+	if (!err) {
+		memcpy(result, plain, SZ_1M);
 		err = ans_lab_rw(file, ITER_DEST, SZ_1M, result, &key, dun + 1);
+	}
 	if (!err && !units_differ(plain, result))
 		err = -EBADMSG;
-	if (!err)
+	if (!err) {
+		memcpy(result, plain, SZ_1M);
 		err = ans_lab_rw(file, ITER_DEST, SZ_1M, result, &key, dun ^ BIT_ULL(32));
+	}
 	if (!err && !units_differ(plain, result))
 		err = -EBADMSG;
 	if (!err)
