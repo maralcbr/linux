@@ -82,6 +82,7 @@ struct dm_crypt_io {
 	struct bio *base_bio;
 	u8 *integrity_metadata;
 	bool integrity_metadata_from_pool:1;
+	bool bypass_write_queue:1;
 
 	struct work_struct work;
 
@@ -165,6 +166,7 @@ struct crypt_config {
 	struct workqueue_struct *io_queue;
 	struct workqueue_struct *crypt_queue;
 
+	bool bulk_write_eligible;
 	spinlock_t write_thread_lock;
 	struct task_struct *write_thread;
 	struct rb_root write_tree;
@@ -255,6 +257,11 @@ MODULE_PARM_DESC(max_read_size, "Maximum size of a read request");
 static unsigned int max_write_size = 0;
 module_param(max_write_size, uint, 0644);
 MODULE_PARM_DESC(max_write_size, "Maximum size of a write request");
+
+/* Qualification only: zero reproduces the installed write path. */
+static unsigned int bulk_write_min_bytes;
+module_param(bulk_write_min_bytes, uint, 0644);
+MODULE_PARM_DESC(bulk_write_min_bytes, "Minimum bio size for the synchronous-write trial");
 
 static unsigned get_max_request_sectors(struct dm_target *ti, struct bio *bio, bool no_split)
 {
@@ -1715,6 +1722,19 @@ static void crypt_free_buffer_pages(struct crypt_config *cc, struct bio *clone)
 	}
 }
 
+static bool crypt_bypass_write_queue(struct crypt_config *cc, struct bio *bio)
+{
+	unsigned int threshold = READ_ONCE(bulk_write_min_bytes);
+
+	if (test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags))
+		return true;
+	return threshold && cc->bulk_write_eligible &&
+		bio_op(bio) == REQ_OP_WRITE && bio->bi_iter.bi_size >= threshold &&
+		!(bio->bi_opf & (REQ_FUA | REQ_PREFLUSH | REQ_ATOMIC | REQ_META |
+				 REQ_NOWAIT | REQ_SWAP)) &&
+		in_task() && !irqs_disabled() && !(current->flags & PF_MEMALLOC);
+}
+
 static void crypt_io_init(struct dm_crypt_io *io, struct crypt_config *cc,
 			  struct bio *bio, sector_t sector)
 {
@@ -1727,6 +1747,7 @@ static void crypt_io_init(struct dm_crypt_io *io, struct crypt_config *cc,
 	io->ctx.r.req = NULL;
 	io->integrity_metadata = NULL;
 	io->integrity_metadata_from_pool = false;
+	io->bypass_write_queue = false;
 	atomic_set(&io->io_pending, 0);
 }
 
@@ -1965,7 +1986,7 @@ static void kcryptd_crypt_write_io_submit(struct dm_crypt_io *io, int async)
 	BUG_ON(io->ctx.iter_out.bi_size);
 
 	if ((likely(!async) && test_bit(DM_CRYPT_NO_OFFLOAD, &cc->flags)) ||
-	    test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags)) {
+	    io->bypass_write_queue) {
 		dm_submit_bio_remap(io->base_bio, clone);
 		return;
 	}
@@ -2068,7 +2089,7 @@ static void kcryptd_crypt_write_convert(struct dm_crypt_io *io)
 
 	crypt_inc_pending(io);
 	r = crypt_convert(cc, ctx,
-			  test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags), true);
+			  io->bypass_write_queue, true);
 	/*
 	 * Crypto API backlogged the request, because its queue was full
 	 * and we're in softirq context, so continue from a workqueue
@@ -2234,7 +2255,7 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 	struct crypt_config *cc = io->cc;
 
 	if ((bio_data_dir(io->base_bio) == READ && test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags)) ||
-	    (bio_data_dir(io->base_bio) == WRITE && test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags))) {
+	    (bio_data_dir(io->base_bio) == WRITE && io->bypass_write_queue)) {
 		/*
 		 * in_hardirq(): Crypto API's skcipher_walk_first() refuses to work in hard IRQ context.
 		 * irqs_disabled(): the kernel may run some IO completion from the idle thread, but
@@ -3392,6 +3413,13 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 		goto bad;
 	}
 
+	cc->bulk_write_eligible = !crypt_integrity_aead(cc) && !cc->tuple_size &&
+		!test_bit(DM_CRYPT_SAME_CPU, &cc->flags) &&
+		!test_bit(DM_CRYPT_HIGH_PRIORITY, &cc->flags) &&
+		cc->tfms_count == 1 &&
+		!crypto_tfm_is_async(crypto_skcipher_tfm(cc->cipher_tfm.tfms[0])) &&
+		!strcmp(crypto_tfm_alg_name(crypto_skcipher_tfm(cc->cipher_tfm.tfms[0])),
+			"xts(aes)");
 	spin_lock_init(&cc->write_thread_lock);
 	cc->write_tree = RB_ROOT;
 
@@ -3493,8 +3521,11 @@ static int crypt_map(struct dm_target *ti, struct bio *bio)
 	if (bio_data_dir(io->base_bio) == READ) {
 		if (kcryptd_io_read(io, CRYPT_MAP_READ_GFP))
 			kcryptd_queue_read(io);
-	} else
+	} else {
+		/* Retain this decision through conversion and completion. */
+		io->bypass_write_queue = crypt_bypass_write_queue(cc, bio);
 		kcryptd_queue_crypt(io);
+	}
 
 	return DM_MAPIO_SUBMITTED;
 }
