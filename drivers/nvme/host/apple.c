@@ -733,6 +733,20 @@ static void apple_nvme_submit_cmd_t8015(struct apple_nvme_queue *q,
 }
 
 
+/* Byte count only. This laboratory build never records a key, DUN or payload. */
+static atomic64_t lab_inline_read_bytes = ATOMIC64_INIT(0);
+
+static int lab_inline_bytes_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%lld\n", atomic64_read(&lab_inline_read_bytes));
+}
+
+static const struct kernel_param_ops lab_inline_bytes_ops = {
+	.get = lab_inline_bytes_get,
+};
+module_param_cb(lab_inline_read_bytes, &lab_inline_bytes_ops, NULL, 0444);
+
+
 static void apple_nvme_submit_cmd_t8103(struct apple_nvme_queue *q,
 				  struct nvme_command *cmd,
 				  struct request *req)
@@ -759,6 +773,8 @@ static void apple_nvme_submit_cmd_t8103(struct apple_nvme_queue *q,
 		__le64 dun_le = cpu_to_le64(req->crypt_ctx->bc_dun[0]);
 
 		tcb->dma_flags |= APPLE_ANS_TCB_AES;
+		if (req_op(req) == REQ_OP_READ)
+			atomic64_add(blk_rq_bytes(req), &lab_inline_read_bytes);
 		memcpy(tcb->aes_iv, &dun_le, sizeof(dun_le));
 		memset(tcb->_aes_unk, 0, sizeof(tcb->_aes_unk));
 		memcpy(tcb->_aes_unk, key, 4);
