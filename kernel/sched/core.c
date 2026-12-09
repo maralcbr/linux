@@ -1999,7 +1999,7 @@ static unsigned int uclamp_scope_set(unsigned int value, bool raise)
  */
 void sched_util_min_scope_prepare(void)
 {
-	sched_uclamp_enable();
+	static_branch_enable(&sched_uclamp_used);
 }
 
 /**
