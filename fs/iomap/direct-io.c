@@ -354,10 +354,13 @@ static ssize_t iomap_dio_bio_iter_one(struct iomap_iter *iter,
 	bio->bi_end_io = iomap_dio_bio_end_io;
 
 
-	if (dio->flags & IOMAP_DIO_BOUNCE)
-		ret = bio_iov_iter_bounce(bio, dio->submit.iter,
-				iomap_max_bio_size(&iter->iomap), alignment);
-	else
+	if (dio->flags & IOMAP_DIO_BOUNCE) {
+		size_t limit = iomap_max_bio_size(&iter->iomap);
+
+		if (dio->flags & IOMAP_DIO_PIPELINE_BOUNCE)
+			limit = min_t(size_t, limit, SZ_512K);
+		ret = bio_iov_iter_bounce(bio, dio->submit.iter, limit, alignment);
+	} else
 		ret = bio_iov_iter_get_pages(bio, dio->submit.iter,
 					     bdev_dma_alignment(bio->bi_bdev),
 					     alignment - 1);
@@ -701,6 +704,7 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 	};
 	bool wait_for_completion =
 		is_sync_kiocb(iocb) || (dio_flags & IOMAP_DIO_FORCE_WAIT);
+	bool pipeline = (dio_flags & IOMAP_DIO_PIPELINE_BOUNCE) && !current->plug;
 	struct blk_plug plug;
 	struct iomap_dio *dio;
 	loff_t ret = 0;
@@ -721,6 +725,8 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 	dio->dops = dops;
 	dio->error = 0;
 	dio->flags = dio_flags & (IOMAP_DIO_FSBLOCK_ALIGNED | IOMAP_DIO_BOUNCE);
+	if (pipeline)
+		dio->flags |= IOMAP_DIO_PIPELINE_BOUNCE;
 	dio->done_before = done_before;
 
 	dio->submit.iter = iter;
@@ -811,7 +817,8 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 
 	inode_dio_begin(inode);
 
-	blk_start_plug(&plug);
+	if (!pipeline)
+		blk_start_plug(&plug);
 	while ((ret = iomap_iter(&iomi, ops)) > 0) {
 		iomi.status = iomap_dio_iter(&iomi, dio);
 
@@ -821,7 +828,8 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 		iocb->ki_flags &= ~IOCB_HIPRI;
 	}
 
-	blk_finish_plug(&plug);
+	if (!pipeline)
+		blk_finish_plug(&plug);
 
 	/*
 	 * We only report that we've read data up to i_size.
