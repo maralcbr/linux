@@ -808,7 +808,13 @@ static int test_page_crc_bytes_get(char *buf, const struct kernel_param *kp)
 	return sysfs_emit(buf, "%lld\n", atomic64_read(&test_page_crc_bytes));
 }
 
+static int test_page_crc_bytes_set(const char *val, const struct kernel_param *kp)
+{
+	return -EPERM;
+}
+
 static const struct kernel_param_ops test_page_crc_ops = {
+	.set = test_page_crc_bytes_set,
 	.get = test_page_crc_bytes_get,
 };
 module_param_cb(test_page_crc_bytes, &test_page_crc_ops, NULL, 0400);
