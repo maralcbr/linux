@@ -43,6 +43,7 @@ struct iomap_dio {
 		struct {
 			struct iov_iter		*iter;
 			struct task_struct	*waiter;
+			struct blk_plug		*plug;
 		} submit;
 
 		/* used for aio completion: */
@@ -336,6 +337,10 @@ static ssize_t iomap_dio_bio_iter_one(struct iomap_iter *iter,
 		struct iomap_dio *dio, loff_t pos, unsigned int alignment,
 		blk_opf_t op)
 {
+	bool pipeline = (dio->flags & IOMAP_DIO_PIPELINE_BOUNCE) &&
+			dio->submit.plug == current->plug &&
+			dio->dops && dio->dops->can_pipeline_write &&
+			dio->dops->can_pipeline_write(iter);
 	unsigned int nr_vecs;
 	struct bio *bio;
 	ssize_t ret;
@@ -357,7 +362,7 @@ static ssize_t iomap_dio_bio_iter_one(struct iomap_iter *iter,
 	if (dio->flags & IOMAP_DIO_BOUNCE) {
 		size_t limit = iomap_max_bio_size(&iter->iomap);
 
-		if (dio->flags & IOMAP_DIO_PIPELINE_BOUNCE)
+		if (pipeline)
 			limit = min_t(size_t, limit, SZ_512K);
 		ret = bio_iov_iter_bounce(bio, dio->submit.iter, limit, alignment);
 	} else
@@ -396,6 +401,11 @@ static ssize_t iomap_dio_bio_iter_one(struct iomap_iter *iter,
 	if (iov_iter_count(dio->submit.iter))
 		dio->iocb->ki_flags &= ~IOCB_HIPRI;
 	iomap_dio_submit_bio(iter, dio, bio, pos);
+	if (pipeline && iov_iter_count(dio->submit.iter)) {
+		/* Dispatch our prefix before copying the next stable buffer. */
+		blk_finish_plug(dio->submit.plug);
+		blk_start_plug(dio->submit.plug);
+	}
 	return ret;
 
 out_bio_release_pages:
@@ -704,7 +714,6 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 	};
 	bool wait_for_completion =
 		is_sync_kiocb(iocb) || (dio_flags & IOMAP_DIO_FORCE_WAIT);
-	bool pipeline = (dio_flags & IOMAP_DIO_PIPELINE_BOUNCE) && !current->plug;
 	struct blk_plug plug;
 	struct iomap_dio *dio;
 	loff_t ret = 0;
@@ -725,7 +734,7 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 	dio->dops = dops;
 	dio->error = 0;
 	dio->flags = dio_flags & (IOMAP_DIO_FSBLOCK_ALIGNED | IOMAP_DIO_BOUNCE);
-	if (pipeline)
+	if (dio_flags & IOMAP_DIO_PIPELINE_BOUNCE)
 		dio->flags |= IOMAP_DIO_PIPELINE_BOUNCE;
 	dio->done_before = done_before;
 
@@ -817,8 +826,8 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 
 	inode_dio_begin(inode);
 
-	if (!pipeline)
-		blk_start_plug(&plug);
+	blk_start_plug(&plug);
+	dio->submit.plug = &plug;
 	while ((ret = iomap_iter(&iomi, ops)) > 0) {
 		iomi.status = iomap_dio_iter(&iomi, dio);
 
@@ -828,8 +837,7 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 		iocb->ki_flags &= ~IOCB_HIPRI;
 	}
 
-	if (!pipeline)
-		blk_finish_plug(&plug);
+	blk_finish_plug(&plug);
 
 	/*
 	 * We only report that we've read data up to i_size.

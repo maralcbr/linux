@@ -620,6 +620,7 @@ struct iomap_read_ops {
 #define IOMAP_DIO_COW		(1 << 1)	/* covers COW extent(s) */
 
 struct iomap_dio_ops {
+	bool (*can_pipeline_write)(const struct iomap_iter *iter);
 	int (*end_io)(struct kiocb *iocb, ssize_t size, int error,
 		      unsigned flags);
 	void (*submit_io)(const struct iomap_iter *iter, struct bio *bio,
