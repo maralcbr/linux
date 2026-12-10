@@ -616,7 +616,13 @@ static int test_csum_get_bytes(char *buf, const struct kernel_param *kp)
 	return sysfs_emit(buf, "%lld\n", atomic64_read(&test_csum_bytes));
 }
 
+static int test_csum_set_bytes(const char *val, const struct kernel_param *kp)
+{
+	return -EPERM;
+}
+
 static const struct kernel_param_ops test_csum_bytes_ops = {
+	.set = test_csum_set_bytes,
 	.get = test_csum_get_bytes,
 };
 module_param_cb(test_csum_bytes, &test_csum_bytes_ops, NULL, 0400);
