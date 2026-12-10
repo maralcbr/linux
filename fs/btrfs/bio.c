@@ -636,7 +636,8 @@ static unsigned int btrfs_test_csum_route(struct btrfs_bio *bbio,
 
 	if (!dev || bioc || !smap->dev || !smap->dev->bdev ||
 	    new_encode_dev(smap->dev->bdev->bd_dev) != dev ||
-	    (len != SZ_256K && len != SZ_512K) ||
+	    (len != SZ_64K && len != SZ_128K &&
+	     len != SZ_256K && len != SZ_512K) ||
 	    !is_data_bbio(bbio) || !bbio->ordered ||
 	    !test_bit(BTRFS_ORDERED_DIRECT, &bbio->ordered->flags) ||
 	    !test_bit(BTRFS_ORDERED_REGULAR, &bbio->ordered->flags))

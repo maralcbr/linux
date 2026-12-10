@@ -892,6 +892,10 @@ static size_t btrfs_pipeline_write_limit(const struct iomap_iter *iter,
 		return 0;
 
 	switch (READ_ONCE(test_pipeline_prefix_kib)) {
+	case 64:
+		return SZ_64K;
+	case 128:
+		return SZ_128K;
 	case 0:
 		return SZ_256K;
 	case 256:
