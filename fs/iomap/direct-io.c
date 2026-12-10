@@ -363,7 +363,7 @@ static ssize_t iomap_dio_bio_iter_one(struct iomap_iter *iter,
 		size_t limit = iomap_max_bio_size(&iter->iomap);
 
 		if (pipeline)
-			limit = min_t(size_t, limit, SZ_512K);
+			limit = min_t(size_t, limit, SZ_256K);
 		ret = bio_iov_iter_bounce(bio, dio->submit.iter, limit, alignment);
 	} else
 		ret = bio_iov_iter_get_pages(bio, dio->submit.iter,
