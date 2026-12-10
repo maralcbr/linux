@@ -939,9 +939,10 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 				goto done;
 
 			route = btrfs_test_csum_route(bbio, bioc, &smap);
-			if (route == 1 || route == 2) {
+			if (route >= 1 && route <= 4) {
+				bbio->test_page_crc = route >= 3;
 				atomic64_add(bio->bi_iter.bi_size, &test_csum_bytes);
-				ret = btrfs_csum_one_bio(bbio, route == 2);
+				ret = btrfs_csum_one_bio(bbio, route == 2 || route == 4);
 			} else {
 				ret = btrfs_bio_csum(bbio);
 			}

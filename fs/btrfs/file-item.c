@@ -4,6 +4,9 @@
  */
 
 #include <linux/bio.h>
+#include <linux/crc32.h>
+#include <linux/moduleparam.h>
+#include <linux/unaligned.h>
 #include <linux/slab.h>
 #include <linux/pagemap.h>
 #include <linux/highmem.h>
@@ -797,6 +800,50 @@ fail:
 	return ret;
 }
 
+/* The route selector restricts this experiment to the chosen data device. */
+static atomic64_t test_page_crc_bytes = ATOMIC64_INIT(0);
+
+static int test_page_crc_bytes_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%lld\n", atomic64_read(&test_page_crc_bytes));
+}
+
+static const struct kernel_param_ops test_page_crc_ops = {
+	.get = test_page_crc_bytes_get,
+};
+module_param_cb(test_page_crc_bytes, &test_page_crc_ops, NULL, 0400);
+
+static bool csum_crc32c_per_page(struct btrfs_bio *bbio,
+				 const struct bvec_iter *start)
+{
+	const struct btrfs_fs_info *fs_info = bbio->inode->root->fs_info;
+	const unsigned int size = fs_info->sectorsize;
+	struct bvec_iter iter;
+	struct bio_vec bv;
+	u8 *dest = bbio->sums->sums;
+
+	if (fs_info->csum_type != BTRFS_CSUM_TYPE_CRC32 || size > PAGE_SIZE)
+		return false;
+
+	__bio_for_each_segment(bv, &bbio->bio, iter, *start) {
+		void *addr;
+		unsigned int off;
+
+		if (!IS_ALIGNED(bv.bv_offset, size) || !IS_ALIGNED(bv.bv_len, size))
+			return false;
+		addr = kmap_local_page(bv.bv_page);
+		for (off = 0; off < bv.bv_len; off += size) {
+			const u8 *data = (const u8 *)addr + bv.bv_offset + off;
+
+			put_unaligned_le32(~crc32c(~0U, data, size), dest);
+			dest += sizeof(__le32);
+		}
+		kunmap_local(addr);
+	}
+	atomic64_add(start->bi_size, &test_page_crc_bytes);
+	return true;
+}
+
 static void csum_one_bio(struct btrfs_bio *bbio, struct bvec_iter *src)
 {
 	struct btrfs_inode *inode = bbio->inode;
@@ -811,6 +858,9 @@ static void csum_one_bio(struct btrfs_bio *bbio, struct bvec_iter *src)
 	phys_addr_t paddrs[BTRFS_MAX_BLOCKSIZE / PAGE_SIZE];
 	u32 offset = 0;
 	int index = 0;
+
+	if (bbio->test_page_crc && csum_crc32c_per_page(bbio, src))
+		return;
 
 	btrfs_bio_for_each_block(paddr, bio, &iter, step) {
 		paddrs[(offset / step) % nr_steps] = paddr;

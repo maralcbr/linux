@@ -97,6 +97,7 @@ struct btrfs_bio {
 
 	/* A synchronous direct reader is waiting for this submission. */
 	bool sync_direct_read:1;
+	bool test_page_crc:1;
 
 	/*
 	 * This member must come last, bio_alloc_bioset will allocate enough
