@@ -5,6 +5,7 @@
  */
 
 #include <linux/blk_types.h>
+#include <linux/moduleparam.h>
 #include <linux/bio.h>
 #include "bio.h"
 #include "ctree.h"
@@ -603,6 +604,40 @@ static void btrfs_submit_bio(struct bio *bio, struct btrfs_io_context *bioc,
  */
 #define BTRFS_ASYNC_CSUM_MIN_SIZE	SZ_512K
 
+/* Temporary lab controls for one selected device with single-stripe I/O. */
+static unsigned int test_csum_dev;
+module_param(test_csum_dev, uint, 0600);
+static unsigned int test_csum_route;
+module_param(test_csum_route, uint, 0600);
+static atomic64_t test_csum_bytes = ATOMIC64_INIT(0);
+
+static int test_csum_get_bytes(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%lld\n", atomic64_read(&test_csum_bytes));
+}
+
+static const struct kernel_param_ops test_csum_bytes_ops = {
+	.get = test_csum_get_bytes,
+};
+module_param_cb(test_csum_bytes, &test_csum_bytes_ops, NULL, 0400);
+
+static unsigned int btrfs_test_csum_route(struct btrfs_bio *bbio,
+					  const struct btrfs_io_context *bioc,
+					  const struct btrfs_io_stripe *smap)
+{
+	unsigned int dev = READ_ONCE(test_csum_dev);
+	unsigned int len = bbio->bio.bi_iter.bi_size;
+
+	if (!dev || bioc || !smap->dev || !smap->dev->bdev ||
+	    new_encode_dev(smap->dev->bdev->bd_dev) != dev ||
+	    (len != SZ_256K && len != SZ_512K) ||
+	    !is_data_bbio(bbio) || !bbio->ordered ||
+	    !test_bit(BTRFS_ORDERED_DIRECT, &bbio->ordered->flags) ||
+	    !test_bit(BTRFS_ORDERED_REGULAR, &bbio->ordered->flags))
+		return 0;
+	return READ_ONCE(test_csum_route);
+}
+
 static int btrfs_bio_csum(struct btrfs_bio *bbio)
 {
 	if (bbio->bio.bi_opf & REQ_META)
@@ -890,11 +925,19 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 		if (!(inode->flags & BTRFS_INODE_NODATASUM) &&
 		    !test_bit(BTRFS_FS_STATE_NO_DATA_CSUMS, &fs_info->fs_state) &&
 		    !btrfs_is_data_reloc_root(inode->root) && !bbio->is_remap) {
+			unsigned int route;
+
 			if (should_async_write(bbio) &&
 			    btrfs_wq_submit_bio(bbio, bioc, &smap, mirror_num))
 				goto done;
 
-			ret = btrfs_bio_csum(bbio);
+			route = btrfs_test_csum_route(bbio, bioc, &smap);
+			if (route == 1 || route == 2) {
+				atomic64_add(bio->bi_iter.bi_size, &test_csum_bytes);
+				ret = btrfs_csum_one_bio(bbio, route == 2);
+			} else {
+				ret = btrfs_bio_csum(bbio);
+			}
 			status = errno_to_blk_status(ret);
 			if (status)
 				goto fail;
