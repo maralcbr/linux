@@ -8,6 +8,8 @@
 #include <linux/radix-tree.h>
 #include <linux/writeback.h>
 #include <linux/workqueue.h>
+#include <linux/moduleparam.h>
+#include <linux/kdev_t.h>
 #include <linux/kthread.h>
 #include <linux/slab.h>
 #include <linux/migrate.h>
@@ -1949,8 +1951,13 @@ static void btrfs_init_qgroup(struct btrfs_fs_info *fs_info)
 	mutex_init(&fs_info->qgroup_rescan_lock);
 }
 
+/* Opt in one lab filesystem by its userspace-encoded mount device. */
+static unsigned int test_endio_dev;
+module_param(test_endio_dev, uint, 0600);
+
 static int btrfs_init_workqueues(struct btrfs_fs_info *fs_info)
 {
+	dev_t dev = fs_info->fs_devices->latest_dev->bdev->bd_dev;
 	u32 max_active = fs_info->thread_pool_size;
 	unsigned int flags = WQ_MEM_RECLAIM | WQ_FREEZABLE | WQ_UNBOUND;
 	unsigned int ordered_flags = WQ_MEM_RECLAIM | WQ_FREEZABLE;
@@ -1972,8 +1979,12 @@ static int btrfs_init_workqueues(struct btrfs_fs_info *fs_info)
 	fs_info->fixup_workers =
 		alloc_ordered_workqueue("btrfs-fixup", ordered_flags);
 
-	fs_info->endio_workers =
-		alloc_workqueue("btrfs-endio", flags, max_active);
+	if (dev && new_encode_dev(dev) == READ_ONCE(test_endio_dev))
+		fs_info->endio_workers = alloc_workqueue("bt-lab-%u-%u",
+				flags | WQ_SYSFS, max_active, MAJOR(dev), MINOR(dev));
+	else
+		fs_info->endio_workers = alloc_workqueue("btrfs-endio", flags,
+							 max_active);
 	fs_info->endio_meta_workers =
 		alloc_workqueue("btrfs-endio-meta", flags, max_active);
 	fs_info->rmw_workers = alloc_workqueue("btrfs-rmw", flags, max_active);
