@@ -337,10 +337,7 @@ static ssize_t iomap_dio_bio_iter_one(struct iomap_iter *iter,
 		struct iomap_dio *dio, loff_t pos, unsigned int alignment,
 		blk_opf_t op)
 {
-	bool pipeline = (dio->flags & IOMAP_DIO_PIPELINE_BOUNCE) &&
-			dio->submit.plug == current->plug &&
-			dio->dops && dio->dops->can_pipeline_write &&
-			dio->dops->can_pipeline_write(iter);
+	size_t pipeline_limit = 0;
 	unsigned int nr_vecs;
 	struct bio *bio;
 	ssize_t ret;
@@ -362,8 +359,12 @@ static ssize_t iomap_dio_bio_iter_one(struct iomap_iter *iter,
 	if (dio->flags & IOMAP_DIO_BOUNCE) {
 		size_t limit = iomap_max_bio_size(&iter->iomap);
 
-		if (pipeline)
-			limit = min_t(size_t, limit, SZ_512K);
+		if ((dio->flags & IOMAP_DIO_PIPELINE_BOUNCE) &&
+		    dio->submit.plug == current->plug &&
+		    dio->dops && dio->dops->pipeline_write_limit)
+			pipeline_limit = dio->dops->pipeline_write_limit(iter, pos);
+		if (pipeline_limit)
+			limit = min(limit, pipeline_limit);
 		ret = bio_iov_iter_bounce(bio, dio->submit.iter, limit, alignment);
 	} else
 		ret = bio_iov_iter_get_pages(bio, dio->submit.iter,
@@ -401,7 +402,7 @@ static ssize_t iomap_dio_bio_iter_one(struct iomap_iter *iter,
 	if (iov_iter_count(dio->submit.iter))
 		dio->iocb->ki_flags &= ~IOCB_HIPRI;
 	iomap_dio_submit_bio(iter, dio, bio, pos);
-	if (pipeline && iov_iter_count(dio->submit.iter)) {
+	if (pipeline_limit && iov_iter_count(dio->submit.iter)) {
 		/* Dispatch our prefix before copying the next stable buffer. */
 		blk_finish_plug(dio->submit.plug);
 		blk_start_plug(dio->submit.plug);

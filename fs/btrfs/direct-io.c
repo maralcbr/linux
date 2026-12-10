@@ -17,6 +17,10 @@
 static unsigned int test_pipeline_dev;
 module_param_named(test_pipeline_dev, test_pipeline_dev, uint, 0600);
 
+/* Experiment on the selected device only; zero requests uniform quarters. */
+static unsigned int test_pipeline_prefix_kib = 512;
+module_param(test_pipeline_prefix_kib, uint, 0600);
+
 struct btrfs_dio_data {
 	loff_t old_isize;
 	struct extent_changeset *data_reserved;
@@ -876,16 +880,36 @@ static const struct iomap_ops btrfs_dio_iomap_ops = {
 	.iomap_next             = btrfs_dio_iomap_next,
 };
 
-static bool btrfs_can_pipeline_write(const struct iomap_iter *iter)
+static size_t btrfs_pipeline_write_limit(const struct iomap_iter *iter,
+					 loff_t pos)
 {
 	const struct btrfs_dio_data *data = iter->private;
+	size_t offset = pos & (SZ_1M - 1);
+	size_t prefix;
 
-	return new_encode_dev(iter->iomap.bdev->bd_dev) == READ_ONCE(test_pipeline_dev) &&
-	       data->ordered && test_bit(BTRFS_ORDERED_REGULAR, &data->ordered->flags);
+	if (new_encode_dev(iter->iomap.bdev->bd_dev) != READ_ONCE(test_pipeline_dev) ||
+	    !data->ordered || !test_bit(BTRFS_ORDERED_REGULAR, &data->ordered->flags))
+		return 0;
+
+	switch (READ_ONCE(test_pipeline_prefix_kib)) {
+	case 0:
+		return SZ_256K;
+	case 256:
+		prefix = SZ_256K;
+		break;
+	case 768:
+		prefix = SZ_512K + SZ_256K;
+		break;
+	default:
+		return SZ_512K;
+	}
+	if (offset < prefix)
+		return prefix - offset;
+	return SZ_1M - offset;
 }
 
 static const struct iomap_dio_ops btrfs_dio_ops = {
-	.can_pipeline_write	= btrfs_can_pipeline_write,
+	.pipeline_write_limit	= btrfs_pipeline_write_limit,
 	.submit_io		= btrfs_dio_submit_io,
 	.bio_set		= &btrfs_dio_bioset,
 };
