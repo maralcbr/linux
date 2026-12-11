@@ -1533,6 +1533,11 @@ static blk_status_t crypt_convert_fast_xts(struct crypt_config *cc,
 	bool encrypt = (bio_data_dir(ctx->bio_in) == WRITE);
 	u64 iv_step = large_iv ? 1 : sector_step;
 
+	if (encrypt)
+		pr_info_once("dm-crypt: lab batch XTS write entered\n");
+	else
+		pr_info_once("dm-crypt: lab batch XTS read entered\n");
+
 	while (ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
 		struct arm64_xts_seg segs[16];
 		struct page *dst_pages[16];
