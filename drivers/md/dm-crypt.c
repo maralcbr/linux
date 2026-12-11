@@ -33,6 +33,7 @@
 #include <asm/page.h>
 #include <linux/unaligned.h>
 #include <crypto/aes.h>
+#include <crypto/internal/simd.h>
 #include <crypto/hash.h>
 #include <crypto/md5.h>
 #include <crypto/skcipher.h>
@@ -163,6 +164,9 @@ struct crypt_config {
 	struct percpu_counter n_allocated_pages;
 
 	struct workqueue_struct *io_queue;
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+	arm64_ce_aes_xts_plain64_segs_fn fast_xts_crypt_segs;
+#endif
 	struct workqueue_struct *crypt_queue;
 
 	spinlock_t write_thread_lock;
@@ -252,6 +256,14 @@ static volatile unsigned long dm_crypt_pages_per_client;
 static unsigned int max_read_size = 0;
 module_param(max_read_size, uint, 0644);
 MODULE_PARM_DESC(max_read_size, "Maximum size of a read request");
+/* Lab controls. An existing mapping keeps its constructor-time choice. */
+static bool trial_batch_mappings;
+module_param(trial_batch_mappings, bool, 0644);
+MODULE_PARM_DESC(trial_batch_mappings, "Allow batched XTS on newly opened trial mappings");
+static bool trial_batch_active = true;
+module_param(trial_batch_active, bool, 0644);
+MODULE_PARM_DESC(trial_batch_active, "Enable batched XTS on eligible trial mappings");
+
 static unsigned int max_write_size = 0;
 module_param(max_write_size, uint, 0644);
 MODULE_PARM_DESC(max_write_size, "Maximum size of a write request");
@@ -1509,6 +1521,66 @@ static void crypt_free_req(struct crypt_config *cc, void *req, struct bio *base_
 		crypt_free_req_skcipher(cc, req, base_bio);
 }
 
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+static blk_status_t crypt_convert_fast_xts(struct crypt_config *cc,
+					   struct convert_context *ctx,
+					   bool atomic)
+{
+	struct crypto_skcipher *tfm = cc->cipher_tfm.tfms[0];
+	unsigned int sector_size = cc->sector_size;
+	unsigned int sector_step = sector_size >> SECTOR_SHIFT;
+	bool large_iv = test_bit(CRYPT_IV_LARGE_SECTORS, &cc->cipher_flags);
+	bool encrypt = (bio_data_dir(ctx->bio_in) == WRITE);
+	u64 iv_step = large_iv ? 1 : sector_step;
+
+	while (ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
+		struct arm64_xts_seg segs[16];
+		struct page *dst_pages[16];
+		unsigned int nr_segs = 0, i;
+		u64 start_iv = large_iv ? (ctx->cc_sector >> cc->sector_shift) :
+					  ctx->cc_sector;
+
+		while (nr_segs < ARRAY_SIZE(segs) &&
+		       ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
+			struct bio_vec bv_in = bio_iter_iovec(ctx->bio_in, ctx->iter_in);
+			struct bio_vec bv_out = bio_iter_iovec(ctx->bio_out, ctx->iter_out);
+			unsigned int chunk = round_down(min(bv_in.bv_len, bv_out.bv_len),
+							sector_size);
+			unsigned int n_sectors;
+
+			if (unlikely(!chunk))
+				return BLK_STS_IOERR;
+
+			segs[nr_segs].src = (const u8 *)page_address(bv_in.bv_page) +
+					    bv_in.bv_offset;
+			segs[nr_segs].dst = (u8 *)page_address(bv_out.bv_page) +
+					    bv_out.bv_offset;
+			segs[nr_segs].len = chunk;
+			dst_pages[nr_segs] = bv_out.bv_page;
+			nr_segs++;
+
+			n_sectors = chunk / sector_size;
+			ctx->cc_sector += (u64)n_sectors * sector_step;
+			ctx->tag_offset += n_sectors;
+			bio_advance_iter(ctx->bio_in, &ctx->iter_in, chunk);
+			bio_advance_iter(ctx->bio_out, &ctx->iter_out, chunk);
+		}
+
+		cc->fast_xts_crypt_segs(tfm, segs, nr_segs, sector_size,
+					start_iv, iv_step, encrypt);
+		if (!encrypt) {
+			for (i = 0; i < nr_segs; i++)
+				flush_dcache_page(dst_pages[i]);
+		}
+		if (!atomic && preemptible())
+			cond_resched();
+	}
+
+	return BLK_STS_OK;
+}
+#endif
+
+
 /*
  * Encrypt / decrypt data from one bio to another one (can be the same one)
  */
@@ -1525,6 +1597,12 @@ static blk_status_t crypt_convert(struct crypt_config *cc,
 	 */
 	if (reset_pending)
 		atomic_set(&ctx->cc_pending, 1);
+
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+	if (reset_pending && cc->fast_xts_crypt_segs && READ_ONCE(trial_batch_active) &&
+	    !atomic && in_task() && crypto_simd_usable())
+		return crypt_convert_fast_xts(cc, ctx, atomic);
+#endif
 
 	while (ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
 
@@ -2710,6 +2788,11 @@ static void crypt_dtr(struct dm_target *ti)
 	if (cc->workqueue_id)
 		ida_free(&workqueue_ida, cc->workqueue_id);
 
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+	if (cc->fast_xts_crypt_segs)
+		symbol_put_addr(cc->fast_xts_crypt_segs);
+#endif
+
 	crypt_free_tfms(cc);
 
 	bioset_exit(&cc->bs);
@@ -3180,6 +3263,33 @@ static int crypt_report_zones(struct dm_target *ti,
  * Construct an encryption mapping:
  * <cipher> [<key>|:<key_size>:<user|logon>:<key_description>] <iv_offset> <dev_path> <start>
  */
+static bool crypt_can_fast_xts(struct crypt_config *cc)
+{
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+	struct crypto_tfm *tfm;
+
+	if (!READ_ONCE(trial_batch_mappings) ||
+	    (cc->sector_size != SECTOR_SIZE && cc->sector_size != SZ_4K) ||
+	    crypt_integrity_aead(cc) || cc->tuple_size ||
+	    cc->tfms_count != 1 || cc->iv_gen_ops != &crypt_iv_plain64_ops ||
+	    test_bit(CRYPT_ENCRYPT_PREPROCESS, &cc->cipher_flags) ||
+	    cc->iv_size != AES_BLOCK_SIZE ||
+	    (cc->sector_size & (AES_BLOCK_SIZE - 1)))
+		return false;
+
+	tfm = crypto_skcipher_tfm(cc->cipher_tfm.tfms[0]);
+	if (crypto_tfm_is_async(tfm) ||
+	    strcmp(crypto_tfm_alg_driver_name(tfm), "xts-aes-ce"))
+		return false;
+
+	cc->fast_xts_crypt_segs = symbol_get(arm64_ce_aes_xts_plain64_crypt_segs);
+	return !!cc->fast_xts_crypt_segs;
+#else
+	return false;
+#endif
+}
+
+
 static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 {
 	struct crypt_config *cc;
@@ -3393,6 +3503,9 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	}
 
 	spin_lock_init(&cc->write_thread_lock);
+	if (crypt_can_fast_xts(cc))
+		DMINFO("batched XTS trial on %s", devname);
+
 	cc->write_tree = RB_ROOT;
 
 	cc->write_thread = kthread_run(dmcrypt_write, cc, "dmcrypt_write/%s", devname);
