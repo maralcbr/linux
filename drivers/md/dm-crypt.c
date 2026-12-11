@@ -275,6 +275,13 @@ static volatile unsigned long dm_crypt_pages_per_client;
 #define DM_CRYPT_DEFAULT_MAX_READ_SIZE		131072
 #define DM_CRYPT_DEFAULT_MAX_WRITE_SIZE		131072
 
+/* Independent lab controls for the two small-write paths in #5628. */
+static bool lab_small_write_inline = true;
+module_param(lab_small_write_inline, bool, 0644);
+
+static bool lab_small_write_direct = true;
+module_param(lab_small_write_direct, bool, 0644);
+
 static unsigned int max_read_size = 0;
 module_param(max_read_size, uint, 0644);
 MODULE_PARM_DESC(max_read_size, "Maximum size of a read request");
@@ -2069,7 +2076,9 @@ static void kcryptd_crypt_write_io_submit(struct dm_crypt_io *io, int async)
 	BUG_ON(io->ctx.iter_out.bi_size);
 
 	if ((likely(!async) && (test_bit(DM_CRYPT_NO_OFFLOAD, &cc->flags) ||
-				(cc->fast_xts && cc->nonrot))) ||
+				(cc->fast_xts && cc->nonrot &&
+				 (clone->bi_iter.bi_size > SZ_16K ||
+				  READ_ONCE(lab_small_write_direct))))) ||
 	    test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags)) {
 		dm_submit_bio_remap(io->base_bio, clone);
 		return;
@@ -2512,7 +2521,7 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 			kcryptd_crypt_read_convert_atomic(io);
 			return;
 		}
-		if (kcryptd_crypt_write_convert_nowait(io))
+		if (READ_ONCE(lab_small_write_inline) && kcryptd_crypt_write_convert_nowait(io))
 			return;
 	}
 
