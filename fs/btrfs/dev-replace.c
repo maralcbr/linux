@@ -1357,6 +1357,16 @@ void btrfs_bio_counter_sub(struct btrfs_fs_info *fs_info, s64 amount)
 	cond_wake_up_nomb(&fs_info->dev_replace.replace_wait);
 }
 
+/*
+ * A mapped parent already holds a count until the final piece is
+ * submitted and completes. Charge its children without waiting for
+ * device replacement, which can itself be waiting for that parent.
+ */
+void btrfs_bio_counter_inc_split(struct btrfs_fs_info *fs_info)
+{
+	percpu_counter_inc(&fs_info->dev_replace.bio_counter);
+}
+
 void btrfs_bio_counter_inc_blocked(struct btrfs_fs_info *fs_info)
 {
 	while (1) {
