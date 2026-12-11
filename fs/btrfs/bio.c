@@ -19,12 +19,12 @@
 #include "raid-stripe-tree.h"
 
 /*
- * Split large single-stripe verified reads into 112 KiB chunks with up to a
- * 128 KiB tail (9 16 KiB-aligned pieces for a 1 MiB read) so multi-core
+ * Split large single-stripe verified reads into 128 KiB chunks with up to a
+ * 128 KiB tail (eight pieces for a 1 MiB read) so multi-core
  * decryption and CRC32C verification run in parallel across cores with only
  * one extent-map and one checksum-tree lookup for the entire bio.
  */
-#define BTRFS_VERIFY_READ_PART_SIZE	(112 * SZ_1K)
+#define BTRFS_VERIFY_READ_PART_SIZE	SZ_128K
 #define BTRFS_VERIFY_READ_TAIL_SIZE	SZ_128K
 
 static struct bio_set btrfs_bioset;
