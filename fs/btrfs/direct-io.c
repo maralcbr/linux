@@ -892,6 +892,7 @@ static void btrfs_dio_submit_io(const struct iomap_iter *iter, struct bio *bio,
 			refcount_inc(&dio_data->ordered->refs);
 			bbio->ordered = dio_data->ordered;
 			bbio->pipeline_write = true;
+			bio->bi_opf |= REQ_NOMERGE;
 			if (is_last) {
 				blk_crypt_inline_write_begin();
 				btrfs_submit_bbio(bbio, 0);
