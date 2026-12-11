@@ -1033,7 +1033,7 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 		 * When queue merging is enabled, blk-mq can flush the
 		 * plug as soon as the next request follows a 128 KiB head.
 		 */
-		if (part_bytes == SZ_64K && tail_bytes == SZ_64K &&
+		if (part_bytes == SZ_64K && tail_bytes <= SZ_64K + SZ_32K &&
 		    length >= SZ_512K &&
 		    length - bbio->bio.bi_iter.bi_size < SZ_256K)
 			piece = SZ_128K;
@@ -1162,6 +1162,13 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 			    blk_bdev_can_poll_direct(smap.dev->bdev)) {
 				part_bytes = SZ_64K;
 				tail_bytes = SZ_64K;
+				/*
+				 * A separate half-size tail can slow sequential
+				 * reads on Apple NVMe. Keep it with
+				 * the preceding piece in this mapping.
+				 */
+				if (length % SZ_64K == SZ_32K)
+					tail_bytes += SZ_32K;
 			}
 
 			ret = btrfs_submit_split_verified_read(bbio, &smap,
