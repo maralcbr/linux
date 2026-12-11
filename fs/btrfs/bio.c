@@ -988,6 +988,33 @@ static bool btrfs_read_needs_verify(const struct btrfs_bio *bbio)
 			 &inode->root->fs_info->fs_state);
 }
 
+/* Lab only. Vary just the last 128 KiB in a 1 MiB verified read. */
+static unsigned int read_tail_mode;
+module_param_named(read_tail_mode, read_tail_mode, uint, 0600);
+
+static u64 lab_read_piece(unsigned int mode, u64 remaining)
+{
+	if (remaining == SZ_128K) {
+		switch (mode) {
+		case 1:
+			return 112 * SZ_1K;
+		case 2:
+			return 96 * SZ_1K;
+		case 3:
+			return 80 * SZ_1K;
+		case 5:
+			return 48 * SZ_1K;
+		}
+	}
+	if (mode == 4 && remaining == SZ_64K)
+		return 48 * SZ_1K;
+	if (mode == 5 && remaining == 80 * SZ_1K)
+		return 48 * SZ_1K;
+	if (mode == 6 && remaining <= SZ_128K)
+		return SZ_32K;
+	return SZ_64K;
+}
+
 static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 					    struct btrfs_io_stripe *smap,
 					    u64 logical, u32 length,
@@ -1001,6 +1028,13 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 		     !btrfs_is_data_reloc_root(inode->root);
 	u8 *all_csum = NULL;
 	size_t csum_off = 0;
+	unsigned int trial = 0;
+
+	if (length == SZ_1M && part_bytes == SZ_64K &&
+	    tail_bytes == SZ_64K && fs_info->sectorsize <= SZ_16K)
+		trial = READ_ONCE(read_tail_mode);
+	if (trial == 4 || trial == 6)
+		tail_bytes = trial == 4 ? SZ_16K : SZ_32K;
 
 	bbio->saved_iter = bbio->bio.bi_iter;
 	if (defer) {
@@ -1033,10 +1067,12 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 		 * When queue merging is enabled, blk-mq can flush the
 		 * plug as soon as the next request follows a 128 KiB head.
 		 */
-		if (part_bytes == SZ_64K && tail_bytes == SZ_64K &&
+		if (part_bytes == SZ_64K && (tail_bytes == SZ_64K || trial) &&
 		    length >= SZ_512K &&
 		    length - bbio->bio.bi_iter.bi_size < SZ_256K)
 			piece = SZ_128K;
+		else if (trial)
+			piece = lab_read_piece(trial, bbio->bio.bi_iter.bi_size);
 		slice_csum = (piece >> fs_info->sectorsize_bits) *
 			     fs_info->csum_size;
 
