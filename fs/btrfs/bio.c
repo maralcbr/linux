@@ -7,6 +7,7 @@
 #include <linux/blk_types.h>
 #include <linux/bio.h>
 #include <linux/crc32.h>
+#include <linux/moduleparam.h>
 #include <linux/unaligned.h>
 #include "bio.h"
 #include "ctree.h"
@@ -26,6 +27,12 @@
  */
 #define BTRFS_VERIFY_READ_PART_SIZE	(112 * SZ_1K)
 #define BTRFS_VERIFY_READ_TAIL_SIZE	SZ_128K
+
+/* Lab control for measuring physical merges of independently verified bios. */
+static unsigned int verified_read_merge;
+module_param_named(verified_read_merge, verified_read_merge, uint, 0600);
+MODULE_PARM_DESC(verified_read_merge,
+                 "Verified read merging: 0 separate, 1 allow prefixes, 2 allow all");
 
 static struct bio_set btrfs_bioset;
 static struct bio_set btrfs_clone_bioset;
@@ -1000,6 +1007,7 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 		     !btrfs_is_data_reloc_root(inode->root);
 	u8 *all_csum = NULL;
 	size_t csum_off = 0;
+	unsigned int merge = READ_ONCE(verified_read_merge);
 
 	bbio->saved_iter = bbio->bio.bi_iter;
 	if (defer) {
@@ -1049,7 +1057,8 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 		}
 		split->sync_direct_read = bbio->sync_direct_read;
 		split->saved_iter = split->bio.bi_iter;
-		split->bio.bi_opf |= REQ_NOMERGE;
+		if (merge != 1 && merge != 2)
+			split->bio.bi_opf |= REQ_NOMERGE;
 		btrfs_bio_counter_inc_blocked(fs_info);
 		btrfs_submit_bio(&split->bio, NULL, smap, mirror_num);
 		smap->physical += part_bytes;
@@ -1076,7 +1085,8 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 		}
 	}
 	bbio->saved_iter = bbio->bio.bi_iter;
-	bbio->bio.bi_opf |= REQ_NOMERGE;
+	if (merge != 2)
+		bbio->bio.bi_opf |= REQ_NOMERGE;
 	btrfs_submit_bio(&bbio->bio, NULL, smap, mirror_num);
 	return 0;
 }
