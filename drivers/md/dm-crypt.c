@@ -275,6 +275,12 @@ static volatile unsigned long dm_crypt_pages_per_client;
 #define DM_CRYPT_DEFAULT_MAX_READ_SIZE		131072
 #define DM_CRYPT_DEFAULT_MAX_WRITE_SIZE		131072
 
+/* Lab A/B control for the bulk AES-XTS decryption worker selector. */
+static bool prefer_remote_read_cluster = true;
+module_param(prefer_remote_read_cluster, bool, 0600);
+MODULE_PARM_DESC(prefer_remote_read_cluster,
+		 "Prefer an idle bulk read worker on another CPU cluster");
+
 static unsigned int max_read_size = 0;
 module_param(max_read_size, uint, 0644);
 MODULE_PARM_DESC(max_read_size, "Maximum size of a read request");
@@ -2418,7 +2424,8 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 		unsigned int nr = cc->nr_pcores;
 		unsigned int cur = raw_smp_processor_id();
 		int cur_cluster = topology_cluster_id(cur);
-		bool prefer_remote = (bio_data_dir(io->base_bio) == READ);
+		bool prefer_remote = bio_data_dir(io->base_bio) == READ &&
+				     READ_ONCE(prefer_remote_read_cluster);
 		unsigned int start = atomic_fetch_inc_relaxed(&cc->pcore_rr);
 		int chosen = -1;
 		int fallback_top_idle = -1;
