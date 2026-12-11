@@ -166,6 +166,7 @@ struct crypt_config {
 	struct workqueue_struct *io_queue;
 #if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
 	arm64_ce_aes_xts_plain64_segs_fn fast_xts_crypt_segs;
+	unsigned long trial_directions;
 #endif
 	struct workqueue_struct *crypt_queue;
 
@@ -1533,10 +1534,11 @@ static blk_status_t crypt_convert_fast_xts(struct crypt_config *cc,
 	bool encrypt = (bio_data_dir(ctx->bio_in) == WRITE);
 	u64 iv_step = large_iv ? 1 : sector_step;
 
-	if (encrypt)
-		pr_info_once("dm-crypt: lab batch XTS write entered\n");
-	else
-		pr_info_once("dm-crypt: lab batch XTS read entered\n");
+	if (!test_bit(encrypt, &cc->trial_directions) &&
+	    !test_and_set_bit(encrypt, &cc->trial_directions))
+		DMINFO("lab batch XTS %pg sector=%u large_iv=%d %s",
+		       cc->dev->bdev, sector_size, large_iv,
+		       encrypt ? "write" : "read");
 
 	while (ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
 		struct arm64_xts_seg segs[16];
