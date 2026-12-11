@@ -5,6 +5,13 @@
  */
 #include <kunit/test.h>
 
+static void apple_nvme_test_cancel_timer(void *data)
+{
+	struct apple_nvme *anv = data;
+
+	hrtimer_cancel(&anv->late_cqe_timer);
+}
+
 /* A controller whose NVMMU registers are plain memory. */
 static struct apple_nvme *apple_nvme_test_anv(struct kunit *test,
 					      const struct apple_nvme_hw *hw)
@@ -19,6 +26,13 @@ static struct apple_nvme *apple_nvme_test_anv(struct kunit *test,
 	anv->mmio_nvmmu = (__force void __iomem *)regs;
 	anv->adminq.is_adminq = true;
 	spin_lock_init(&anv->lock);
+	hrtimer_setup(&anv->late_cqe_timer, apple_nvme_late_cqe_timer,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_nvme_test_cancel_timer,
+						  anv),
+			0);
 	return anv;
 }
 
@@ -859,8 +873,6 @@ static void apple_nvme_test_irq_polled_io_defers_to_timer(struct kunit *test)
 
 	WRITE_ONCE(anv->quarantined, false);
 	apple_nvme_enable_queue(&anv->ioq);
-	hrtimer_setup(&anv->late_cqe_timer, apple_nvme_late_cqe_timer,
-		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 
 	io_req = apple_nvme_test_start(test, ctx);
 	apple_nvme_test_account_irq(anv, &anv->ioq, io_req);
