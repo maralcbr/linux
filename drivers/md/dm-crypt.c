@@ -20,6 +20,7 @@
 #include <linux/key.h>
 #include <linux/bio.h>
 #include <linux/blkdev.h>
+#include <linux/blk-bdev-poll.h>
 #include <linux/blk-integrity.h>
 #include <linux/crc32.h>
 #include <linux/mempool.h>
@@ -188,6 +189,7 @@ struct crypt_config {
 	arm64_ce_aes_xts_plain64_segs_fn fast_xts_crypt_segs;
 #endif
 	bool pcore_cpuhp_registered;
+	bool poll_flusher_registered;
 	bool fast_xts;
 	bool nonrot;
 
@@ -2481,6 +2483,49 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 	queue_work(cc->crypt_queue, &io->work);
 }
 
+static DEFINE_PER_CPU(struct dm_crypt_io *, dm_crypt_poll_deferred_read);
+static DEFINE_MUTEX(dm_crypt_poll_lock);
+static unsigned int dm_crypt_poll_users;
+
+static void dm_crypt_poll_flush_deferred(bool inline_now)
+{
+	struct dm_crypt_io *io = raw_cpu_xchg(dm_crypt_poll_deferred_read, NULL);
+
+	if (!io)
+		return;
+	if (inline_now)
+		kcryptd_crypt_read_convert(io);
+	else
+		kcryptd_queue_crypt_now(io);
+}
+
+static const struct blk_crypt_poll_flusher dm_crypt_poll_flusher = {
+	.flush = dm_crypt_poll_flush_deferred,
+	.owner = THIS_MODULE,
+};
+
+static void crypt_register_poll_flusher(struct crypt_config *cc)
+{
+	if (!cc->fast_xts || cc->poll_flusher_registered)
+		return;
+	mutex_lock(&dm_crypt_poll_lock);
+	if (++dm_crypt_poll_users == 1)
+		blk_register_crypt_poll_flusher(&dm_crypt_poll_flusher);
+	cc->poll_flusher_registered = true;
+	mutex_unlock(&dm_crypt_poll_lock);
+}
+
+static void crypt_unregister_poll_flusher(struct crypt_config *cc)
+{
+	if (!cc->poll_flusher_registered)
+		return;
+	mutex_lock(&dm_crypt_poll_lock);
+	cc->poll_flusher_registered = false;
+	if (--dm_crypt_poll_users == 0)
+		blk_unregister_crypt_poll_flusher(&dm_crypt_poll_flusher);
+	mutex_unlock(&dm_crypt_poll_lock);
+}
+
 static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 {
 	struct crypt_config *cc = io->cc;
@@ -2504,15 +2549,26 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 		}
 	}
 
-	if (cc->fast_xts && io->base_bio->bi_iter.bi_size <= SZ_16K &&
-	    in_task() && !irqs_disabled() &&
+	if (cc->fast_xts && in_task() && !irqs_disabled() &&
 	    !(io->base_bio->bi_opf & REQ_SWAP) && !current_is_kswapd() &&
 	    !(current->flags & PF_MEMALLOC)) {
-		if (bio_data_dir(io->base_bio) == READ) {
+		if (bio_data_dir(io->base_bio) == READ && blk_in_bdev_poll()) {
+			struct dm_crypt_io *prev;
+
+			prev = raw_cpu_xchg(dm_crypt_poll_deferred_read, io);
+			if (prev)
+				kcryptd_queue_crypt_now(prev);
+			return;
+		}
+		if (bio_data_dir(io->base_bio) == READ &&
+		    io->base_bio->bi_iter.bi_size <= SZ_16K) {
 			kcryptd_crypt_read_convert_atomic(io);
 			return;
 		}
-		if (kcryptd_crypt_write_convert_nowait(io))
+		if (bio_data_dir(io->base_bio) == WRITE &&
+		    (io->base_bio->bi_iter.bi_size <= SZ_16K ||
+		     blk_crypt_should_inline_write()) &&
+		    kcryptd_crypt_write_convert_nowait(io))
 			return;
 	}
 
@@ -3019,6 +3075,7 @@ static void crypt_dtr(struct dm_target *ti)
 		destroy_workqueue(cc->io_queue);
 	if (cc->crypt_queue)
 		destroy_workqueue(cc->crypt_queue);
+	crypt_unregister_poll_flusher(cc);
 	crypt_destroy_pcore_workers(cc);
 
 	if (cc->workqueue_id)
@@ -3842,6 +3899,7 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	cc->fast_xts = crypt_can_fast_xts(cc);
 	cc->nonrot = !blk_queue_rot(bdev_get_queue(cc->dev->bdev));
 	crypt_init_pcore_workers(cc);
+	crypt_register_poll_flusher(cc);
 
 	spin_lock_init(&cc->write_thread_lock);
 	cc->write_tree = RB_ROOT;

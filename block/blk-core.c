@@ -1022,6 +1022,96 @@ int bio_poll(struct bio *bio, struct io_comp_batch *iob, unsigned int flags)
 }
 EXPORT_SYMBOL_GPL(bio_poll);
 
+static const struct blk_crypt_poll_flusher __rcu *blk_crypt_poll_flusher;
+static DEFINE_PER_CPU(unsigned int, blk_bdev_poll_depth);
+static DEFINE_PER_CPU(struct task_struct *, blk_crypt_inline_write_task);
+
+void blk_register_crypt_poll_flusher(const struct blk_crypt_poll_flusher *f)
+{
+	rcu_assign_pointer(blk_crypt_poll_flusher, f);
+}
+EXPORT_SYMBOL_GPL(blk_register_crypt_poll_flusher);
+
+void blk_unregister_crypt_poll_flusher(const struct blk_crypt_poll_flusher *f)
+{
+	if (rcu_access_pointer(blk_crypt_poll_flusher) == f) {
+		RCU_INIT_POINTER(blk_crypt_poll_flusher, NULL);
+		synchronize_rcu();
+	}
+}
+EXPORT_SYMBOL_GPL(blk_unregister_crypt_poll_flusher);
+
+bool blk_in_bdev_poll(void)
+{
+	return in_task() && !irqs_disabled() &&
+	       raw_cpu_read(blk_bdev_poll_depth) > 0;
+}
+EXPORT_SYMBOL_GPL(blk_in_bdev_poll);
+
+void blk_crypt_inline_write_begin(void)
+{
+	migrate_disable();
+	raw_cpu_write(blk_crypt_inline_write_task, current);
+}
+EXPORT_SYMBOL_GPL(blk_crypt_inline_write_begin);
+
+void blk_crypt_inline_write_end(void)
+{
+	if (raw_cpu_read(blk_crypt_inline_write_task) == current)
+		raw_cpu_write(blk_crypt_inline_write_task, NULL);
+	migrate_enable();
+}
+EXPORT_SYMBOL_GPL(blk_crypt_inline_write_end);
+
+bool blk_crypt_should_inline_write(void)
+{
+	bool ret;
+
+	migrate_disable();
+	ret = raw_cpu_read(blk_crypt_inline_write_task) == current;
+	migrate_enable();
+	return ret;
+}
+EXPORT_SYMBOL_GPL(blk_crypt_should_inline_write);
+
+static void blk_crypt_flush_deferred(bool inline_now)
+{
+	const struct blk_crypt_poll_flusher *f;
+	struct module *owner = NULL;
+	void (*fn)(bool) = NULL;
+
+	rcu_read_lock();
+	f = rcu_dereference(blk_crypt_poll_flusher);
+	if (f && f->flush && try_module_get(f->owner)) {
+		fn = f->flush;
+		owner = f->owner;
+	}
+	rcu_read_unlock();
+
+	if (fn) {
+		fn(inline_now);
+		module_put(owner);
+	}
+}
+
+static bool blk_mq_poll_has_inflight(struct request_queue *q)
+{
+	struct blk_mq_tag_set *set = q->tag_set;
+	struct blk_mq_hw_ctx *hctx;
+	unsigned long i;
+
+	if (blk_mq_is_shared_tags(set->flags))
+		return set->shared_tags &&
+		       sbitmap_any_bit_set(&set->shared_tags->bitmap_tags.sb);
+
+	queue_for_each_hw_ctx(q, hctx, i) {
+		if (hctx && hctx->tags &&
+		    sbitmap_any_bit_set(&hctx->tags->bitmap_tags.sb))
+			return true;
+	}
+	return false;
+}
+
 static bool blk_mq_can_poll_shared_cq(struct request_queue *q)
 {
 	struct blk_mq_tag_set *set = q->tag_set;
@@ -1080,6 +1170,7 @@ void blk_bdev_poll_wait(struct block_device *bdev,
 		unsigned int nq = set->map[HCTX_TYPE_POLL].nr_queues;
 		unsigned int i;
 
+		migrate_disable();
 		while (READ_ONCE(*waiter) && !need_resched()) {
 			DEFINE_IO_COMP_BATCH(iob);
 			int found = 0;
@@ -1094,14 +1185,22 @@ void blk_bdev_poll_wait(struct block_device *bdev,
 				if (r > 0)
 					found += r;
 			}
-			if (!rq_list_empty(&iob.req_list))
+			if (!rq_list_empty(&iob.req_list)) {
+				unsigned int depth =
+					raw_cpu_inc_return(blk_bdev_poll_depth);
+
 				iob.complete(&iob);
+				raw_cpu_dec(blk_bdev_poll_depth);
+				if (depth == 1)
+					blk_crypt_flush_deferred(!blk_mq_poll_has_inflight(q));
+			}
 			if (!found)
 				cpu_relax();
 			if ((++spins & 15) == 0 &&
 			    !ktime_before(ktime_get(), deadline))
 				break;
 		}
+		migrate_enable();
 	}
 
 	blk_queue_exit(q);

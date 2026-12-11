@@ -884,9 +884,19 @@ static void btrfs_dio_submit_io(const struct iomap_iter *iter, struct bio *bio,
 	 */
 	if (iter->flags & IOMAP_WRITE) {
 		if (dio_data->shared_ordered) {
+			bool is_last = (file_offset + dip->bytes ==
+					dio_data->ordered->file_offset +
+					dio_data->ordered->num_bytes);
+
 			refcount_inc(&dio_data->ordered->refs);
 			bbio->ordered = dio_data->ordered;
 			bbio->pipeline_write = true;
+			if (is_last) {
+				blk_crypt_inline_write_begin();
+				btrfs_submit_bbio(bbio, 0);
+				blk_crypt_inline_write_end();
+				return;
+			}
 		} else {
 			int ret;
 
