@@ -28,6 +28,11 @@
 #define BTRFS_VERIFY_READ_PART_SIZE	(112 * SZ_1K)
 #define BTRFS_VERIFY_READ_TAIL_SIZE	SZ_128K
 
+/* Lab only. Compare large initial pieces with uniform 64 KiB. */
+static unsigned int read_batch_mode;
+module_param_named(read_batch_mode, read_batch_mode, uint, 0600);
+MODULE_PARM_DESC(read_batch_mode, "Initial verified read batch trial");
+
 static struct bio_set btrfs_bioset;
 static struct bio_set btrfs_clone_bioset;
 static struct bio_set btrfs_repair_bioset;
@@ -1001,6 +1006,22 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 		     !btrfs_is_data_reloc_root(inode->root);
 	u8 *all_csum = NULL;
 	size_t csum_off = 0;
+	unsigned int mode = READ_ONCE(read_batch_mode);
+	unsigned int front = 0;
+	u64 first = SZ_128K;
+
+	if (length == SZ_1M && part_bytes == SZ_64K &&
+	    tail_bytes == SZ_64K && fs_info->sectorsize <= SZ_16K) {
+		switch (mode) {
+		case 1: front = 1; break;
+		case 2: front = 2; break;
+		case 3: front = 4; break;
+		case 4: front = 1; first = SZ_256K; break;
+		case 5: front = 1; part_bytes = 112 * SZ_1K;
+			tail_bytes = part_bytes; break;
+		case 6: part_bytes = 112 * SZ_1K; tail_bytes = SZ_128K; break;
+		}
+	}
 
 	bbio->saved_iter = bbio->bio.bi_iter;
 	if (defer) {
@@ -1025,10 +1046,13 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 
 	while (bbio->bio.bi_iter.bi_size > tail_bytes) {
 		struct btrfs_bio *split;
-		size_t slice_csum = (part_bytes >> fs_info->sectorsize_bits) *
+		u64 piece = front ? first : part_bytes;
+		size_t slice_csum = (piece >> fs_info->sectorsize_bits) *
 				    fs_info->csum_size;
 
-		split = btrfs_split_bio(fs_info, bbio, part_bytes);
+		if (front)
+			front--;
+		split = btrfs_split_bio(fs_info, bbio, piece);
 		if (IS_ERR(split))
 			break;
 		if (defer) {
@@ -1041,7 +1065,7 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 				split->csum = kmalloc(slice_csum, GFP_NOFS);
 				if (!split->csum) {
 					btrfs_bio_end_io(split, BLK_STS_RESOURCE);
-					smap->physical += part_bytes;
+					smap->physical += piece;
 					csum_off += slice_csum;
 					break;
 				}
@@ -1053,7 +1077,7 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 		split->bio.bi_opf |= REQ_NOMERGE;
 		btrfs_bio_counter_inc_split(fs_info);
 		btrfs_submit_bio(&split->bio, NULL, smap, mirror_num);
-		smap->physical += part_bytes;
+		smap->physical += piece;
 		csum_off += slice_csum;
 	}
 
