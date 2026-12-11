@@ -507,11 +507,13 @@ static int btrfs_dio_iomap_begin(struct inode *inode, loff_t start,
 
 	{
 		bool sync_read = dio_data->sync_direct_read;
+		bool large_read_head = dio_data->large_read_head;
 		bool sync_write = dio_data->sync_direct_write;
 		struct btrfs_bio *deferred_csum = dio_data->deferred_csum_bbio;
 
 		memset(dio_data, 0, sizeof(*dio_data));
 		dio_data->sync_direct_read = sync_read;
+		dio_data->large_read_head = large_read_head;
 		dio_data->sync_direct_write = sync_write;
 		dio_data->deferred_csum_bbio = deferred_csum;
 	}

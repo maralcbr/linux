@@ -1038,7 +1038,7 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 		 * When queue merging is enabled, blk-mq can flush the
 		 * plug as soon as the next request follows a 128 KiB head.
 		 */
-		if (part_bytes == SZ_64K &&
+		if (part_bytes == SZ_64K && tail_bytes <= SZ_64K + SZ_32K &&
 		    length >= SZ_512K &&
 		    length - bbio->bio.bi_iter.bi_size < SZ_256K)
 			piece = SZ_128K;
@@ -1158,6 +1158,7 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 		    READ_ONCE(fs_info->fs_devices->num_devices) == 1 &&
 		    READ_ONCE(fs_info->fs_devices->total_devices) == 1 &&
 		    blk_bdev_can_poll_direct(smap.dev->bdev)) {
+			pr_info_once("btrfs: lab split verified 32 KiB read head\n");
 			part_bytes = SZ_16K;
 			tail_bytes = SZ_16K;
 		}
