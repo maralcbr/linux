@@ -34,6 +34,10 @@ module_param_named(verified_read_merge, verified_read_merge, uint, 0600);
 MODULE_PARM_DESC(verified_read_merge,
                  "Verified read merging: 0 separate, 1 allow prefixes, 2 allow all");
 
+static unsigned int verified_read_kib;
+module_param_named(verified_read_kib, verified_read_kib, uint, 0600);
+MODULE_PARM_DESC(verified_read_kib, "Lab verified read size for large direct reads in KiB");
+
 static struct bio_set btrfs_bioset;
 static struct bio_set btrfs_clone_bioset;
 static struct bio_set btrfs_repair_bioset;
@@ -1139,6 +1143,15 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 		u64 tail_bytes = max_t(u64, part_bytes,
 				       round_down(BTRFS_VERIFY_READ_TAIL_SIZE,
 						  fs_info->sectorsize));
+
+		unsigned int kib = READ_ONCE(verified_read_kib);
+
+		/* Keep the parent layout for small I/O and unsupported sizes. */
+		if (length >= SZ_512K && kib >= 32 && kib <= 128 &&
+		    IS_ALIGNED(kib, 16) && fs_info->sectorsize <= SZ_16K) {
+			part_bytes = kib * SZ_1K;
+			tail_bytes = part_bytes;
+		}
 
 		if (map_length == length &&
 		    bbio->bio.bi_pool != &btrfs_clone_bioset &&
