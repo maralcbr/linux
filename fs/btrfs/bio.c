@@ -988,7 +988,7 @@ static bool btrfs_read_needs_verify(const struct btrfs_bio *bbio)
 			 &inode->root->fs_info->fs_state);
 }
 
-/* Lab only. Vary just the last 128 KiB in a 1 MiB verified read. */
+/* Lab only. Vary the last 128 KiB or restore the old split for comparison. */
 static unsigned int read_tail_mode;
 module_param_named(read_tail_mode, read_tail_mode, uint, 0600);
 
@@ -1033,6 +1033,11 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 	if (length == SZ_1M && part_bytes == SZ_64K &&
 	    tail_bytes == SZ_64K && fs_info->sectorsize <= SZ_16K)
 		trial = READ_ONCE(read_tail_mode);
+	if (trial == 7) {
+		part_bytes = 112 * SZ_1K;
+		tail_bytes = SZ_128K;
+		trial = 0;
+	}
 	if (trial == 4 || trial == 6)
 		tail_bytes = trial == 4 ? SZ_16K : SZ_32K;
 
