@@ -34,6 +34,20 @@ module_param_named(verified_read_merge, verified_read_merge, uint, 0600);
 MODULE_PARM_DESC(verified_read_merge,
                  "Verified read merging: 0 separate, 1 allow prefixes, 2 allow all");
 
+/* Lab-only controls for fully mapped 1 MiB verified reads. */
+static unsigned int verified_read_shape;
+module_param_named(verified_read_shape, verified_read_shape, uint, 0600);
+MODULE_PARM_DESC(verified_read_shape, "Select a lab layout for 1 MiB verified reads");
+
+static const struct {
+	u16 first_kib;
+	u16 middle_kib;
+} read_shapes[] = {
+	{  32, 112 }, {  96, 112 },
+	{  64,  64 }, { 256, 256 },
+	{  16, 144 }, { 144, 144 },
+};
+
 static struct bio_set btrfs_bioset;
 static struct bio_set btrfs_clone_bioset;
 static struct bio_set btrfs_repair_bioset;
@@ -1008,6 +1022,15 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 	u8 *all_csum = NULL;
 	size_t csum_off = 0;
 	unsigned int merge = READ_ONCE(verified_read_merge);
+	unsigned int shape = READ_ONCE(verified_read_shape);
+	u64 first_bytes = part_bytes;
+
+	if (length == SZ_1M && fs_info->sectorsize <= SZ_16K &&
+	    shape >= 1 && shape <= ARRAY_SIZE(read_shapes)) {
+		first_bytes = read_shapes[shape - 1].first_kib * SZ_1K;
+		part_bytes = read_shapes[shape - 1].middle_kib * SZ_1K;
+		tail_bytes = part_bytes;
+	}
 
 	bbio->saved_iter = bbio->bio.bi_iter;
 	if (defer) {
@@ -1032,10 +1055,12 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 
 	while (bbio->bio.bi_iter.bi_size > tail_bytes) {
 		struct btrfs_bio *split;
-		size_t slice_csum = (part_bytes >> fs_info->sectorsize_bits) *
+		u64 piece_bytes = bbio->bio.bi_iter.bi_size == length ?
+			first_bytes : part_bytes;
+		size_t slice_csum = (piece_bytes >> fs_info->sectorsize_bits) *
 				    fs_info->csum_size;
 
-		split = btrfs_split_bio(fs_info, bbio, part_bytes);
+		split = btrfs_split_bio(fs_info, bbio, piece_bytes);
 		if (IS_ERR(split))
 			break;
 		if (defer) {
@@ -1048,7 +1073,7 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 				split->csum = kmalloc(slice_csum, GFP_NOFS);
 				if (!split->csum) {
 					btrfs_bio_end_io(split, BLK_STS_RESOURCE);
-					smap->physical += part_bytes;
+					smap->physical += piece_bytes;
 					csum_off += slice_csum;
 					break;
 				}
@@ -1061,7 +1086,7 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 			split->bio.bi_opf |= REQ_NOMERGE;
 		btrfs_bio_counter_inc_blocked(fs_info);
 		btrfs_submit_bio(&split->bio, NULL, smap, mirror_num);
-		smap->physical += part_bytes;
+		smap->physical += piece_bytes;
 		csum_off += slice_csum;
 	}
 
