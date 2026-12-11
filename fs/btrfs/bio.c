@@ -28,6 +28,10 @@
 #define BTRFS_VERIFY_READ_PART_SIZE	(112 * SZ_1K)
 #define BTRFS_VERIFY_READ_TAIL_SIZE	SZ_128K
 
+/* Lab only. Bit 0 splits a 32 KiB head, bit 1 combines a 32 KiB tail. */
+static unsigned int read_edge_mode;
+module_param_named(read_edge_mode, read_edge_mode, uint, 0600);
+
 static struct bio_set btrfs_bioset;
 static struct bio_set btrfs_clone_bioset;
 static struct bio_set btrfs_repair_bioset;
@@ -996,7 +1000,8 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 {
 	struct btrfs_inode *inode = bbio->inode;
 	struct btrfs_fs_info *fs_info = inode->root->fs_info;
-	bool defer = bbio->sync_direct_read && bbio->deferred_csum_slot &&
+	bool defer = length > SZ_32K && bbio->sync_direct_read &&
+		     bbio->deferred_csum_slot &&
 		     !*bbio->deferred_csum_slot &&
 		     !btrfs_is_data_reloc_root(inode->root);
 	u8 *all_csum = NULL;
@@ -1033,7 +1038,7 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 		 * When queue merging is enabled, blk-mq can flush the
 		 * plug as soon as the next request follows a 128 KiB head.
 		 */
-		if (part_bytes == SZ_64K && tail_bytes == SZ_64K &&
+		if (part_bytes == SZ_64K &&
 		    length >= SZ_512K &&
 		    length - bbio->bio.bi_iter.bi_size < SZ_256K)
 			piece = SZ_128K;
@@ -1143,6 +1148,20 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 				       round_down(BTRFS_VERIFY_READ_TAIL_SIZE,
 						  fs_info->sectorsize));
 
+		unsigned int mode = READ_ONCE(read_edge_mode);
+
+		if ((mode & 1) && length == SZ_32K && bbio->large_read_head &&
+		    map_length == length &&
+		    bbio->bio.bi_pool != &btrfs_clone_bioset &&
+		    fs_info->sectorsize <= SZ_16K &&
+		    atomic_read(&inode->vfs_inode.i_dio_count) == 1 &&
+		    READ_ONCE(fs_info->fs_devices->num_devices) == 1 &&
+		    READ_ONCE(fs_info->fs_devices->total_devices) == 1 &&
+		    blk_bdev_can_poll_direct(smap.dev->bdev)) {
+			part_bytes = SZ_16K;
+			tail_bytes = SZ_16K;
+		}
+
 		if (map_length == length &&
 		    bbio->bio.bi_pool != &btrfs_clone_bioset &&
 		    part_bytes >= fs_info->sectorsize &&
@@ -1162,6 +1181,8 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 			    blk_bdev_can_poll_direct(smap.dev->bdev)) {
 				part_bytes = SZ_64K;
 				tail_bytes = SZ_64K;
+				if ((mode & 2) && length % SZ_64K == SZ_32K)
+					tail_bytes = SZ_64K + SZ_32K;
 			}
 
 			ret = btrfs_submit_split_verified_read(bbio, &smap,

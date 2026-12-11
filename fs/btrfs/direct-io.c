@@ -23,6 +23,7 @@ struct btrfs_dio_data {
 	bool nocow_done;
 	bool updated_isize;
 	bool sync_direct_read;
+	bool large_read_head;
 	bool sync_direct_write;
 	bool shared_ordered;
 	struct btrfs_bio *deferred_csum_bbio;
@@ -868,6 +869,8 @@ static void btrfs_dio_submit_io(const struct iomap_iter *iter, struct bio *bio,
 	btrfs_bio_init(bbio, BTRFS_I(iter->inode), file_offset,
 		       btrfs_dio_end_io, bio->bi_private);
 	bbio->sync_direct_read = dio_data->sync_direct_read;
+	bbio->large_read_head = dio_data->large_read_head;
+	dio_data->large_read_head = false;
 	bbio->sync_direct_write = dio_data->sync_direct_write;
 	if (dio_data->sync_direct_read && !dio_data->deferred_csum_bbio)
 		bbio->deferred_csum_slot = &dio_data->deferred_csum_bbio;
@@ -1018,6 +1021,8 @@ static ssize_t btrfs_dio_read(struct kiocb *iocb, struct iov_iter *iter,
 {
 	struct btrfs_dio_data data = {
 		.sync_direct_read = is_sync_kiocb(iocb),
+		.large_read_head = iov_iter_count(iter) >= SZ_512K &&
+				   iov_iter_count(iter) <= SZ_2M,
 	};
 
 	return iomap_dio_rw(iocb, iter, &btrfs_dio_iomap_ops, &btrfs_dio_ops,
