@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 
+#include <linux/blk-bdev-poll.h>
 #include <linux/file.h>
 #include <linux/fsverity.h>
 #include <linux/iomap.h>
