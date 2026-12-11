@@ -266,6 +266,11 @@ static bool inline_bulk_writes = true;
 module_param(inline_bulk_writes, bool, 0644);
 MODULE_PARM_DESC(inline_bulk_writes, "Allow inline encryption of bulk writes on devices that request it");
 
+static bool native_4k_bulk_writes;
+module_param(native_4k_bulk_writes, bool, 0644);
+MODULE_PARM_DESC(native_4k_bulk_writes,
+		 "Allow bulk write routing on new native 4 KiB XTS mappings on opted-in queues");
+
 static unsigned get_max_request_sectors(struct dm_target *ti, struct bio *bio, bool no_split)
 {
 	struct crypt_config *cc = ti->private;
@@ -1725,14 +1730,21 @@ static void crypt_free_buffer_pages(struct crypt_config *cc, struct bio *clone)
 	}
 }
 
-/* The queue hint applies to synchronous, sub-block XTS conversions. */
+/* Qualify geometry and cipher once, when the mapping is created. */
 static bool crypt_can_inline_bulk_writes(struct crypt_config *cc)
 {
 	struct block_device *bdev = cc->dev->bdev;
 	struct crypto_tfm *tfm;
 
+	if (cc->sector_size == SECTOR_SIZE) {
+		if (cc->sector_size >= bdev_logical_block_size(bdev))
+			return false;
+	} else if (cc->sector_size != SZ_4K || bdev_logical_block_size(bdev) != SZ_4K ||
+		   !READ_ONCE(native_4k_bulk_writes)) {
+		return false;
+	}
+
 	if (!(bdev_get_queue(bdev)->limits.features & BLK_FEAT_INLINE_CRYPT_WRITES) ||
-	    cc->sector_size != SECTOR_SIZE || cc->sector_size >= bdev_logical_block_size(bdev) ||
 	    cc->iv_gen_ops != &crypt_iv_plain64_ops ||
 	    crypt_integrity_aead(cc) || cc->tuple_size || cc->tfms_count != 1 ||
 	    test_bit(DM_CRYPT_SAME_CPU, &cc->flags) ||
