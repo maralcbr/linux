@@ -10,7 +10,10 @@
 
 #include <linux/arch_topology.h>
 #include <linux/completion.h>
+#include <linux/cpu.h>
 #include <linux/cpuhotplug.h>
+#include <linux/of.h>
+#include <linux/pm_qos.h>
 #include <linux/err.h>
 #include <linux/highmem.h>
 #include <linux/module.h>
@@ -184,6 +187,7 @@ struct crypt_config {
 	unsigned int nr_pcores;
 	unsigned long pcore_min_cap;
 	atomic_t pcore_rr;
+	struct crypt_read_burst *read_burst;
 #if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
 	arm64_ce_aes_xts_plain64_segs_fn fast_xts_crypt_segs;
 #endif
@@ -2351,14 +2355,102 @@ static void kcryptd_set_worker_uclamp(struct task_struct *task,
 #endif
 }
 
+/* Diagnostic only. Never arm the QoS request during normal boot. */
+static bool lab_read_latency;
+module_param(lab_read_latency, bool, 0600);
+
+struct crypt_read_burst {
+	struct delayed_work work;
+	atomic_t pieces;
+	unsigned long last;
+	bool held;
+	unsigned int nr;
+	struct dev_pm_qos_request reqs[];
+};
+
+static void crypt_read_latency_work(struct work_struct *work)
+{
+	struct crypt_read_burst *b = container_of(to_delayed_work(work),
+						 struct crypt_read_burst, work);
+	unsigned int i;
+	bool hold = READ_ONCE(lab_read_latency) &&
+		    time_before(jiffies, READ_ONCE(b->last) + msecs_to_jiffies(8));
+
+	if (hold != b->held) {
+		for (i = 0; i < b->nr; i++)
+			dev_pm_qos_update_request(&b->reqs[i], hold ? 20 :
+						  PM_QOS_RESUME_LATENCY_NO_CONSTRAINT);
+		b->held = hold;
+	}
+	if (hold)
+		queue_delayed_work(system_dfl_wq, &b->work, msecs_to_jiffies(4));
+}
+
+static void crypt_read_latency_destroy(struct crypt_read_burst *b)
+{
+	if (!b)
+		return;
+	disable_delayed_work_sync(&b->work);
+	while (b->nr)
+		dev_pm_qos_remove_request(&b->reqs[--b->nr]);
+	kfree(b);
+}
+
+static void crypt_read_latency_init(struct crypt_config *cc)
+{
+	struct crypt_read_burst *b;
+	unsigned int i;
+
+	if (!of_machine_is_compatible("apple,t6000") &&
+	    !of_machine_is_compatible("apple,t6021"))
+		return;
+
+	b = kzalloc(struct_size(b, reqs, cc->nr_pcores), GFP_KERNEL);
+	if (!b)
+		return;
+	INIT_DELAYED_WORK(&b->work, crypt_read_latency_work);
+	b->last = jiffies - HZ;
+	for (i = 0; i < cc->nr_pcores; i++) {
+		struct device *dev = get_cpu_device(cc->pcore_workers[i].cpu);
+
+		if (!dev || dev_pm_qos_add_request(dev, &b->reqs[i],
+						  DEV_PM_QOS_RESUME_LATENCY,
+						  PM_QOS_RESUME_LATENCY_NO_CONSTRAINT) < 0) {
+			crypt_read_latency_destroy(b);
+			return;
+		}
+		b->nr++;
+	}
+	cc->read_burst = b;
+}
+
+static void crypt_note_bulk_read(struct dm_crypt_io *io)
+{
+	struct crypt_read_burst *b = io->cc->read_burst;
+	unsigned long now, prev;
+
+	if (!b || !READ_ONCE(lab_read_latency) ||
+	    io->base_bio->bi_iter.bi_size < SZ_64K)
+		return;
+	/* Check the rate once per >= 4 MiB. Require two closely spaced batches. */
+	if (atomic_inc_return_relaxed(&b->pieces) & 63)
+		return;
+	now = jiffies;
+	prev = xchg(&b->last, now);
+	if (time_before(now, prev + msecs_to_jiffies(8)))
+		queue_delayed_work(system_dfl_wq, &b->work, 0);
+}
+
 static void kcryptd_pcore_kwork(struct kthread_work *kwork)
 {
 	struct dm_crypt_io *io = container_of(kwork, struct dm_crypt_io, kwork);
 
-	if (bio_data_dir(io->base_bio) == READ)
+	if (bio_data_dir(io->base_bio) == READ) {
+		crypt_note_bulk_read(io);
 		kcryptd_crypt_read_convert(io);
-	else
+	} else {
 		kcryptd_crypt_write_convert(io);
+	}
 }
 
 static bool kcryptd_crypt_write_convert_nowait(struct dm_crypt_io *io)
@@ -3001,6 +3093,7 @@ static void crypt_destroy_pcore_workers(struct crypt_config *cc)
 		if (cc->pcore_workers[i].worker)
 			kthread_destroy_worker(cc->pcore_workers[i].worker);
 	}
+	crypt_read_latency_destroy(cc->read_burst);
 	kfree(cc->pcore_workers);
 	cc->pcore_workers = NULL;
 	cc->nr_pcores = 0;
@@ -3604,6 +3697,7 @@ static void crypt_init_pcore_workers(struct crypt_config *cc)
 	}
 	cc->nr_pcores = idx;
 	atomic_set(&cc->pcore_rr, 0);
+	crypt_read_latency_init(cc);
 
 	mutex_lock(&crypt_pcore_cpuhp_lock);
 	if (crypt_pcore_cpuhp_state < 0) {
