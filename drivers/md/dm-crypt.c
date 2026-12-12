@@ -93,6 +93,7 @@ struct dm_crypt_io {
 	struct task_struct *read_submitter;
 	u8 *integrity_metadata;
 	bool integrity_metadata_from_pool:1;
+	u8 lab_policy;
 
 	union {
 		struct work_struct work;
@@ -1825,6 +1826,41 @@ static void crypt_free_buffer_pages(struct crypt_config *cc, struct bio *clone)
 	}
 }
 
+/* Lab only. 0 unrestricted, 1 pin only, 2 submitter, 3 workers. */
+static unsigned int lab_inline_policy = 2;
+module_param(lab_inline_policy, uint, 0600);
+
+static DEFINE_PER_CPU(u64, lab_candidates);
+static DEFINE_PER_CPU(u64, lab_inlined);
+static DEFINE_PER_CPU(u64, lab_deferred);
+static DEFINE_PER_CPU(u64, lab_other);
+
+static int lab_counts_set(const char *val, const struct kernel_param *kp)
+{
+	return -EPERM;
+}
+
+static int lab_counts_get(char *buf, const struct kernel_param *kp)
+{
+	u64 pins = 0, done = 0, deferred = 0, other = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		pins += READ_ONCE(per_cpu(lab_candidates, cpu));
+		done += READ_ONCE(per_cpu(lab_inlined, cpu));
+		deferred += READ_ONCE(per_cpu(lab_deferred, cpu));
+		other += READ_ONCE(per_cpu(lab_other, cpu));
+	}
+	return scnprintf(buf, PAGE_SIZE, "%llu %llu %llu %llu\n",
+			 pins, done, deferred, other);
+}
+
+static const struct kernel_param_ops lab_counts_ops = {
+	.set = lab_counts_set,
+	.get = lab_counts_get,
+};
+module_param_cb(lab_counts, &lab_counts_ops, NULL, 0400);
+
 static bool crypt_inline_read_hint(struct crypt_config *cc, struct bio *bio)
 {
 	return cc->fast_xts && bio_op(bio) == REQ_OP_READ &&
@@ -1843,9 +1879,13 @@ static void crypt_io_init(struct dm_crypt_io *io, struct crypt_config *cc,
 	 * a delayed read completes.
 	 */
 	io->read_submitter = NULL;
+	io->lab_policy = READ_ONCE(lab_inline_policy);
 	if (crypt_inline_read_hint(cc, bio) && in_task() &&
-	    !test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags))
-		io->read_submitter = get_task_struct(current);
+	    !test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags)) {
+		this_cpu_inc(lab_candidates);
+		if (io->lab_policy == 1 || io->lab_policy == 2)
+			io->read_submitter = get_task_struct(current);
+	}
 	io->sector = sector;
 	io->error = 0;
 	io->ctx.aead_recheck = false;
@@ -2626,15 +2666,20 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 		}
 	}
 
-	/* Only the original submitter may take the hinted inline path. */
-	if (io->read_submitter == current &&
-	    crypt_inline_read_hint(cc, io->base_bio) &&
+	if (crypt_inline_read_hint(cc, io->base_bio) &&
 	    in_task() && preemptible() && !irqs_disabled() &&
 	    !rcu_preempt_depth() &&
 	    !(io->base_bio->bi_opf & REQ_SWAP) && !current_is_kswapd() &&
 	    !(current->flags & PF_MEMALLOC)) {
-		kcryptd_crypt_read_convert_atomic(io);
-		return;
+		if (io->read_submitter && io->read_submitter != current)
+			this_cpu_inc(lab_other);
+		if (io->lab_policy < 2 ||
+		    (io->lab_policy == 2 && io->read_submitter == current)) {
+			this_cpu_inc(lab_inlined);
+			kcryptd_crypt_read_convert_atomic(io);
+			return;
+		}
+		this_cpu_inc(lab_deferred);
 	}
 
 	if (cc->fast_xts && in_task() && !irqs_disabled() &&
