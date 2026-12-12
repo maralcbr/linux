@@ -670,6 +670,9 @@ struct btrfs_fs_info {
 	spinlock_t delayed_iput_lock;
 	struct list_head delayed_iputs;
 	atomic_t nr_delayed_iputs;
+
+	/* Large verified direct reads on a shared completion queue. */
+	atomic_t active_verified_reads;
 	wait_queue_head_t delayed_iputs_wait;
 
 	atomic64_t tree_mod_seq;

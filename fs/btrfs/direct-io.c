@@ -799,6 +799,8 @@ static void btrfs_dio_end_io(struct btrfs_bio *bbio)
 		btrfs_finish_ordered_extent(bbio->ordered, dip->file_offset,
 					    dip->bytes, !bio->bi_status);
 	} else {
+		if (bbio->counted_verified_read)
+			atomic_dec(&inode->root->fs_info->active_verified_reads);
 		btrfs_unlock_dio_extent(&inode->io_tree, dip->file_offset,
 					dip->file_offset + dip->bytes - 1, NULL);
 	}

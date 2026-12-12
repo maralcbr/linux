@@ -1179,20 +1179,27 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 		    part_bytes >= fs_info->sectorsize &&
 		    map_length > tail_bytes) {
 			/*
-			 * On shared-CQ devices, smaller pieces let decryption
-			 * and verification start earlier. Keep the old split
-			 * when the inode already has parallel direct I/O.
-			 * This is a sizing hint, not an exclusion guarantee.
-			 * Limit the extra work to 32 pieces per mapped range.
+			 * Smaller pieces overlap decryption and verification
+			 * with I/O. With several readers the queue already
+			 * has parallel work, even across different inodes.
+			 * Count each eligible parent once, including when
+			 * it keeps the coarser split. Its direct I/O end
+			 * callback drops the count after all children finish.
 			 */
 			if (length >= SZ_512K && length <= SZ_2M &&
 			    fs_info->sectorsize <= SZ_16K &&
-			    atomic_read(&inode->vfs_inode.i_dio_count) == 1 &&
 			    READ_ONCE(fs_info->fs_devices->num_devices) == 1 &&
 			    READ_ONCE(fs_info->fs_devices->total_devices) == 1 &&
 			    blk_bdev_can_poll_direct(smap.dev->bdev)) {
-				part_bytes = SZ_64K;
-				tail_bytes = SZ_64K;
+				int active;
+
+				bbio->counted_verified_read = true;
+				active = atomic_inc_return_relaxed(&fs_info->active_verified_reads);
+				if (active == 1 &&
+				    atomic_read(&inode->vfs_inode.i_dio_count) == 1) {
+					part_bytes = SZ_64K;
+					tail_bytes = SZ_64K;
+				}
 			}
 
 			ret = btrfs_submit_split_verified_read(bbio, &smap,

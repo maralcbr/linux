@@ -108,6 +108,9 @@ struct btrfs_bio {
 	/* A synchronous direct reader is waiting for this submission. */
 	bool sync_direct_read:1;
 
+	/* Only the original direct read owns the filesystem count. */
+	bool counted_verified_read:1;
+
 	/* A synchronous direct writer is waiting for this submission. */
 	bool sync_direct_write:1;
 
