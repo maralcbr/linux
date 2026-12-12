@@ -4,6 +4,8 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/anon_inodes.h>
+#include <linux/module.h>
 #include <linux/bio.h>
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -5534,6 +5536,50 @@ out_unlock:
 	return ret;
 }
 
+/* Lab-only. Exclude balance and replacement while reading a fixed fixture. */
+static void lab_read_finish(struct file *src)
+{
+	btrfs_exclop_finish(inode_to_fs_info(file_inode(src)));
+	allow_write_access(src);
+	fput(src);
+}
+
+static int lab_read_release(struct inode *inode, struct file *file)
+{
+	lab_read_finish(file->private_data);
+	return 0;
+}
+
+static const struct file_operations lab_read_fops = {
+	.owner = THIS_MODULE,
+	.release = lab_read_release,
+};
+
+static int lab_read_guard(struct file *file)
+{
+	struct inode *inode = file_inode(file);
+	struct btrfs_fs_info *fs_info = inode_to_fs_info(inode);
+	int fd;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!S_ISREG(inode->i_mode) || !(file->f_mode & FMODE_READ) ||
+	    (file->f_mode & FMODE_WRITE) || i_size_read(inode) != (8ULL << 30))
+		return -EINVAL;
+	if (deny_write_access(file))
+		return -ETXTBSY;
+	if (!btrfs_exclop_start(fs_info, BTRFS_EXCLOP_LAB_READ)) {
+		allow_write_access(file);
+		return -EBUSY;
+	}
+	get_file(file);
+	fd = anon_inode_getfd("[lab-btrfs-read]", &lab_read_fops, file,
+			      O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		lab_read_finish(file);
+	return fd;
+}
+
 long btrfs_ioctl(struct file *file, unsigned int
 		cmd, unsigned long arg)
 {
@@ -5543,6 +5589,8 @@ long btrfs_ioctl(struct file *file, unsigned int
 	void __user *argp = (void __user *)arg;
 
 	switch (cmd) {
+	case _IO(BTRFS_IOCTL_MAGIC, 250):
+		return lab_read_guard(file);
 	case FS_IOC_GETVERSION:
 		return btrfs_ioctl_getversion(inode, argp);
 	case FS_IOC_GETFSLABEL:

@@ -1351,6 +1351,9 @@ static ssize_t btrfs_exclusive_operation_show(struct kobject *kobj,
 		case BTRFS_EXCLOP_RESIZE:
 			str = "resize\n";
 			break;
+		case BTRFS_EXCLOP_LAB_READ:
+			str = "lab read\n";
+			break;
 		case BTRFS_EXCLOP_SWAP_ACTIVATE:
 			str = "swap activate\n";
 			break;
