@@ -54,8 +54,12 @@ static inline void part_stat_set_all(struct block_device *part, int value)
 	 part_stat_read(part, field[STAT_WRITE]) +			\
 	 part_stat_read(part, field[STAT_DISCARD]))
 
+/*
+ * A local interrupt can account completions while a task polls the
+ * same disk. Disabling preemption alone does not serialize the adds.
+ */
 #define __part_stat_add(part, field, addnd)				\
-	__this_cpu_add((part)->bd_stats->field, addnd)
+	this_cpu_add((part)->bd_stats->field, addnd)
 
 #define part_stat_add(part, field, addnd)	do {			\
 	__part_stat_add((part), field, addnd);				\
