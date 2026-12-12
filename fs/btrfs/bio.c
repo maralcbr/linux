@@ -4,6 +4,7 @@
  * Copyright (C) 2022 Christoph Hellwig.
  */
 
+#include <linux/moduleparam.h>
 #include <linux/blk-bdev-poll.h>
 #include <linux/blk_types.h>
 #include <linux/bio.h>
@@ -27,6 +28,10 @@
  */
 #define BTRFS_VERIFY_READ_PART_SIZE	(112 * SZ_1K)
 #define BTRFS_VERIFY_READ_TAIL_SIZE	SZ_128K
+
+/* Lab only: bit 0 final piece, bit 1 previous piece. */
+static unsigned int lab_read_hint;
+module_param(lab_read_hint, uint, 0600);
 
 static struct bio_set btrfs_bioset;
 static struct bio_set btrfs_clone_bioset;
@@ -998,6 +1003,8 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 	struct btrfs_fs_info *fs_info = inode->root->fs_info;
 	const bool lead_large = part_bytes == SZ_64K && tail_bytes == SZ_64K &&
 				length >= SZ_512K;
+	const unsigned int hint = lead_large && length % SZ_64K == 0 ?
+				  READ_ONCE(lab_read_hint) : 0;
 	bool defer = bbio->sync_direct_read && bbio->deferred_csum_slot &&
 		     !*bbio->deferred_csum_slot &&
 		     !btrfs_is_data_reloc_root(inode->root);
@@ -1068,6 +1075,9 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 			}
 			memcpy(split->csum, all_csum + csum_off, slice_csum);
 		}
+		if ((hint & 2) && piece == SZ_64K &&
+		    bbio->bio.bi_iter.bi_size == SZ_64K)
+			bio_set_flag(&split->bio, BIO_CRYPT_INLINE_HINT);
 		split->sync_direct_read = bbio->sync_direct_read;
 		split->saved_iter = split->bio.bi_iter;
 		split->bio.bi_opf |= REQ_NOMERGE;
@@ -1096,6 +1106,8 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 			bbio->csum = all_csum;
 		}
 	}
+	if ((hint & 1) && bbio->bio.bi_iter.bi_size == SZ_64K)
+		bio_set_flag(&bbio->bio, BIO_CRYPT_INLINE_HINT);
 	bbio->saved_iter = bbio->bio.bi_iter;
 	bbio->bio.bi_opf |= REQ_NOMERGE;
 	btrfs_submit_bio(&bbio->bio, NULL, smap, mirror_num);

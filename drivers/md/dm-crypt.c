@@ -275,6 +275,17 @@ static volatile unsigned long dm_crypt_pages_per_client;
 #define DM_CRYPT_DEFAULT_MAX_READ_SIZE		131072
 #define DM_CRYPT_DEFAULT_MAX_WRITE_SIZE		131072
 
+static atomic_t lab_read_seen = ATOMIC_INIT(0);
+static atomic_t lab_read_inline = ATOMIC_INIT(0);
+static int lab_read_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "%u %u\n",
+			 (unsigned int)atomic_read(&lab_read_seen),
+			 (unsigned int)atomic_read(&lab_read_inline));
+}
+static const struct kernel_param_ops lab_read_ops = { .get = lab_read_get };
+module_param_cb(lab_read_counts, &lab_read_ops, NULL, 0400);
+
 static unsigned int max_read_size = 0;
 module_param(max_read_size, uint, 0644);
 MODULE_PARM_DESC(max_read_size, "Maximum size of a read request");
@@ -2504,11 +2515,25 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 		}
 	}
 
+	if (cc->fast_xts && bio_op(io->base_bio) == REQ_OP_READ &&
+	    bio_flagged(io->base_bio, BIO_CRYPT_INLINE_HINT) &&
+	    io->base_bio->bi_iter.bi_size == SZ_64K) {
+		atomic_inc(&lab_read_seen);
+		if (in_task() && preemptible() && !irqs_disabled() &&
+		    !rcu_preempt_depth() &&
+		    !(io->base_bio->bi_opf & REQ_SWAP) && !current_is_kswapd() &&
+		    !(current->flags & PF_MEMALLOC)) {
+			atomic_inc(&lab_read_inline);
+			kcryptd_crypt_read_convert_atomic(io);
+			return;
+		}
+	}
+
 	if (cc->fast_xts && in_task() && !irqs_disabled() &&
 	    (io->base_bio->bi_iter.bi_size <= SZ_16K ||
 	     (bio_op(io->base_bio) == REQ_OP_WRITE &&
 	      io->base_bio->bi_iter.bi_size <= SZ_256K &&
-	      bio_flagged(io->base_bio, BIO_CRYPT_INLINE_WRITE))) &&
+	      bio_flagged(io->base_bio, BIO_CRYPT_INLINE_HINT))) &&
 	    !(io->base_bio->bi_opf & REQ_SWAP) && !current_is_kswapd() &&
 	    !(current->flags & PF_MEMALLOC)) {
 		if (bio_data_dir(io->base_bio) == READ) {
