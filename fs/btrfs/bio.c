@@ -8,6 +8,7 @@
 #include <linux/blk_types.h>
 #include <linux/bio.h>
 #include <linux/crc32.h>
+#include <linux/moduleparam.h>
 #include <linux/unaligned.h>
 #include "bio.h"
 #include "ctree.h"
@@ -1004,6 +1005,42 @@ static bool btrfs_read_needs_verify(const struct btrfs_bio *bbio)
 			 &inode->root->fs_info->fs_state);
 }
 
+/* Lab only. Sample once per eligible mapping. */
+static unsigned int lab_read_heads = 2;
+
+static int lab_set_read_heads(const char *val, const struct kernel_param *kp)
+{
+	unsigned int count;
+	int ret;
+
+	if (!val)
+		return -EINVAL;
+	ret = kstrtouint(val, 10, &count);
+	if (ret)
+		return ret;
+	if (count > 7)
+		return -ERANGE;
+	WRITE_ONCE(*(unsigned int *)kp->arg, count);
+	return 0;
+}
+
+static const struct kernel_param_ops lab_read_heads_ops = {
+	.set = lab_set_read_heads,
+	.get = param_get_uint,
+};
+module_param_cb(lab_read_heads, &lab_read_heads_ops, &lab_read_heads, 0600);
+MODULE_PARM_DESC(lab_read_heads, "Lab: leading 128 KiB pieces on eligible reads (0-7)");
+
+static u32 lab_read_lead_bytes(bool hint, u32 length)
+{
+	if (!hint)
+		return SZ_256K;
+
+	/* Preserve the final two 64 KiB pieces and the inline hint. */
+	return min_t(u32, READ_ONCE(lab_read_heads),
+		     (length - SZ_128K) / SZ_128K) * SZ_128K;
+}
+
 static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 					    struct btrfs_io_stripe *smap,
 					    u64 logical, u32 length,
@@ -1015,6 +1052,7 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 	const bool lead_large = part_bytes == SZ_64K && tail_bytes == SZ_64K &&
 				length >= SZ_512K;
 	const bool hint = lead_large && length % SZ_64K == 0;
+	const u32 lead_bytes = lab_read_lead_bytes(hint, length);
 	bool defer = bbio->sync_direct_read && bbio->deferred_csum_slot &&
 		     !*bbio->deferred_csum_slot &&
 		     !btrfs_is_data_reloc_root(inode->root);
@@ -1056,11 +1094,11 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 		size_t slice_csum;
 
 		/*
-		 * Lead the fine-grained layout with two larger pieces.
+		 * Lead the fine-grained layout with larger pieces.
 		 * When queue merging is enabled, blk-mq can flush the
 		 * plug as soon as the next request follows a 128 KiB head.
 		 */
-		if (lead_large && length - bbio->bio.bi_iter.bi_size < SZ_256K)
+		if (lead_large && length - bbio->bio.bi_iter.bi_size < lead_bytes)
 			piece = SZ_128K;
 		slice_csum = (piece >> fs_info->sectorsize_bits) *
 			     fs_info->csum_size;
