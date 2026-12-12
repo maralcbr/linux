@@ -1182,6 +1182,54 @@ static bool maybe_fail_all_tickets(struct btrfs_space_info *space_info)
 	return (tickets_id != space_info->tickets_id);
 }
 
+/*
+ * A commit can grant the front ticket while leaving most of the metadata
+ * tied up in reservations.  The next batch starts reclaim from scratch.
+ * If we reach the same decision again without an intervening commit, try
+ * a second metadata chunk before committing yet another transaction.
+ */
+static bool try_early_metadata_chunk(struct btrfs_space_info *space_info)
+{
+	struct btrfs_fs_info *fs_info = space_info->fs_info;
+	struct btrfs_fs_devices *devices = fs_info->fs_devices;
+	const u64 chunk = READ_ONCE(space_info->chunk_size);
+	u64 avail;
+
+	lockdep_assert_held(&space_info->lock);
+
+	if (space_info->tried_early_metadata || !space_info->reclaim_commit ||
+	    space_info->reclaim_commit != btrfs_get_last_trans_committed(fs_info))
+		return false;
+
+	/* Only the large default metadata layout on a single DUP device. */
+	if (space_info->flags != BTRFS_BLOCK_GROUP_METADATA ||
+	    btrfs_is_zoned(fs_info) || READ_ONCE(devices->num_devices) != 1 ||
+	    READ_ONCE(devices->rw_devices) != 1 ||
+	    chunk != SZ_1G || space_info->total_bytes != chunk ||
+	    !(btrfs_metadata_alloc_profile(fs_info) & BTRFS_BLOCK_GROUP_DUP))
+		return false;
+
+	/*
+	 * Require reservations for a whole chunk.  Prefer reclaim when a
+	 * commit could release at least a quarter of the current capacity.
+	 */
+	if (space_info->bytes_may_use < chunk ||
+	    space_info->bytes_pinned >= chunk / 4)
+		return false;
+
+	/*
+	 * FLUSH_ALL discounts profile-adjusted free space by 64 after a
+	 * data chunk allowance.  Spend at most 1/16 of that headroom.
+	 */
+	avail = calc_available_free_space(space_info, BTRFS_RESERVE_FLUSH_ALL);
+	if (avail < chunk / 4)
+		return false;
+
+	/* Do not repeatedly allocate a group the cleaner may remove. */
+	space_info->tried_early_metadata = true;
+	return true;
+}
+
 static void do_async_reclaim_metadata_space(struct btrfs_space_info *space_info)
 {
 	struct btrfs_fs_info *fs_info = space_info->fs_info;
@@ -1208,8 +1256,17 @@ static void do_async_reclaim_metadata_space(struct btrfs_space_info *space_info)
 
 	flush_state = FLUSH_DELAYED_ITEMS_NR;
 	do {
+		u64 committed = 0;
+
+		if (flush_state == COMMIT_TRANS)
+			committed = btrfs_get_last_trans_committed(fs_info);
 		flush_space(space_info, to_reclaim, flush_state, false);
 		spin_lock(&space_info->lock);
+		if (flush_state == COMMIT_TRANS) {
+			const u64 now = btrfs_get_last_trans_committed(fs_info);
+
+			space_info->reclaim_commit = now != committed ? now : 0;
+		}
 		if (list_empty(&space_info->tickets)) {
 			space_info->flush = false;
 			spin_unlock(&space_info->lock);
@@ -1234,16 +1291,12 @@ static void do_async_reclaim_metadata_space(struct btrfs_space_info *space_info)
 			flush_state++;
 
 		/*
-		 * We don't want to force a chunk allocation until we've tried
-		 * pretty hard to reclaim space.  Think of the case where we
-		 * freed up a bunch of space and so have a lot of pinned space
-		 * to reclaim.  We would rather use that than possibly create a
-		 * underutilized metadata chunk.  So if this is our first run
-		 * through the flushing state machine skip ALLOC_CHUNK_FORCE and
-		 * commit the transaction.  If nothing has changed the next go
-		 * around then we can force a chunk allocation.
+		 * Normally commit before forcing a chunk allocation so we
+		 * reuse pinned space.  Allow an earlier attempt if pressure
+		 * persisted across a previous reclaim commit.
 		 */
-		if (flush_state == ALLOC_CHUNK_FORCE && !commit_cycles)
+		if (flush_state == ALLOC_CHUNK_FORCE && !commit_cycles &&
+		    !try_early_metadata_chunk(space_info))
 			flush_state++;
 
 		if (flush_state > final_state) {

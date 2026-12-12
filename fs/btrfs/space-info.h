@@ -177,6 +177,9 @@ struct btrfs_space_info {
 
 	bool flush;		/* set if we are trying to make space */
 
+	/* Only one early metadata allocation attempt per mount. */
+	bool tried_early_metadata;
+
 	unsigned int force_alloc;	/* set if we need to force a chunk
 					   alloc for this space */
 
@@ -203,6 +206,9 @@ struct btrfs_space_info {
 	 * it's not stored per ticket.
 	 */
 	u64 tickets_id;
+
+	/* Last generation seen after a metadata reclaim commit, under lock. */
+	u64 reclaim_commit;
 
 	struct rw_semaphore groups_sem;
 	/* for block groups in our same type */
