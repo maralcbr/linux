@@ -1188,6 +1188,7 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 			if (length >= SZ_512K && length <= SZ_2M &&
 			    fs_info->sectorsize <= SZ_16K &&
 			    atomic_read(&inode->vfs_inode.i_dio_count) == 1 &&
+			    atomic_read(&fs_info->lab_large_dio_reads) <= 1 &&
 			    READ_ONCE(fs_info->fs_devices->num_devices) == 1 &&
 			    READ_ONCE(fs_info->fs_devices->total_devices) == 1 &&
 			    blk_bdev_can_poll_direct(smap.dev->bdev)) {

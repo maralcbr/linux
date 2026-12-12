@@ -723,6 +723,7 @@ struct btrfs_fs_info {
 	struct task_struct *transaction_kthread;
 	struct task_struct *cleaner_kthread;
 	u32 thread_pool_size;
+	atomic_t lab_large_dio_reads;
 
 	struct kobject *space_info_kobj;
 	struct kobject *qgroups_kobj;

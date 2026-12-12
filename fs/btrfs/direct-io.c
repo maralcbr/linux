@@ -3,6 +3,7 @@
 #include <linux/file.h>
 #include <linux/fsverity.h>
 #include <linux/iomap.h>
+#include <linux/moduleparam.h>
 #include "ctree.h"
 #include "delalloc-space.h"
 #include "direct-io.h"
@@ -1013,15 +1014,50 @@ static const struct iomap_dio_ops btrfs_dio_ops = {
 	.bio_set		= &btrfs_dio_bioset,
 };
 
+/* Temporary comparison only. Switch between passes after readers finish. */
+static bool lab_count_large_reads;
+
+static int lab_set_count_large_reads(const char *val,
+				     const struct kernel_param *kp)
+{
+	bool enable;
+	int ret;
+
+	if (!val)
+		return -EINVAL;
+	ret = kstrtobool(val, &enable);
+	if (ret)
+		return ret;
+	WRITE_ONCE(*(bool *)kp->arg, enable);
+	return 0;
+}
+
+static const struct kernel_param_ops lab_count_ops = {
+	.set = lab_set_count_large_reads,
+	.get = param_get_bool,
+};
+module_param_cb(lab_count_large_reads, &lab_count_ops, &lab_count_large_reads, 0600);
+MODULE_PARM_DESC(lab_count_large_reads, "Lab: count large synchronous reads per filesystem");
+
 static ssize_t btrfs_dio_read(struct kiocb *iocb, struct iov_iter *iter,
 			      size_t done_before)
 {
 	struct btrfs_dio_data data = {
 		.sync_direct_read = is_sync_kiocb(iocb),
 	};
+	struct btrfs_fs_info *fs_info = inode_to_fs_info(file_inode(iocb->ki_filp));
+	const bool count = data.sync_direct_read && iov_iter_count(iter) >= SZ_512K &&
+			   READ_ONCE(lab_count_large_reads);
+	ssize_t ret;
 
-	return iomap_dio_rw(iocb, iter, &btrfs_dio_iomap_ops, &btrfs_dio_ops,
-			    IOMAP_DIO_PARTIAL | IOMAP_DIO_FSBLOCK_ALIGNED, &data, done_before);
+	/* Pair locally even on short I/O, errors and parameter changes. */
+	if (count)
+		atomic_inc(&fs_info->lab_large_dio_reads);
+	ret = iomap_dio_rw(iocb, iter, &btrfs_dio_iomap_ops, &btrfs_dio_ops,
+			   IOMAP_DIO_PARTIAL | IOMAP_DIO_FSBLOCK_ALIGNED, &data, done_before);
+	if (count)
+		atomic_dec(&fs_info->lab_large_dio_reads);
+	return ret;
 }
 
 static bool need_stable_write(struct btrfs_inode *inode)
