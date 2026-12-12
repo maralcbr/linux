@@ -15,6 +15,7 @@
 #include <linux/mm.h>
 #include <linux/init.h>
 #include <linux/slab.h>
+#include <linux/sizes.h>
 #include <linux/workqueue.h>
 #include <linux/smp.h>
 #include <linux/interrupt.h>
@@ -1387,6 +1388,56 @@ static inline unsigned short blk_plug_max_rq_count(struct blk_plug *plug)
 	return BLK_MAX_REQUEST_COUNT;
 }
 
+/* Lab only. Zero retains the normal plug policy. */
+static unsigned int lab_read_batch;
+
+static int lab_set_batch(const char *val, const struct kernel_param *kp)
+{
+	unsigned int limit;
+	int ret;
+
+	if (!val)
+		return -EINVAL;
+	ret = kstrtouint(val, 10, &limit);
+	if (ret)
+		return ret;
+	if (limit > 8)
+		return -ERANGE;
+	WRITE_ONCE(*(unsigned int *)kp->arg, limit);
+	return 0;
+}
+
+static const struct kernel_param_ops lab_batch_ops = {
+	.set = lab_set_batch,
+	.get = param_get_uint,
+};
+module_param_cb(lab_read_batch, &lab_batch_ops, &lab_read_batch, 0600);
+MODULE_PARM_DESC(lab_read_batch, "Lab: shared-CQ 64 KiB read batch (0-8)");
+
+static bool lab_small_read(struct request *rq)
+{
+	return req_op(rq) == REQ_OP_READ && (rq->cmd_flags & REQ_NOMERGE) &&
+	       blk_rq_bytes(rq) == SZ_64K;
+}
+
+static bool lab_read_batch_full(struct blk_plug *plug, struct request *rq)
+{
+	unsigned int limit = READ_ONCE(lab_read_batch);
+	struct request *prev;
+
+	if (!limit || plug->rq_count < limit || plug->multiple_queues ||
+	    !lab_small_read(rq) || !rq->q->tag_set ||
+	    !(rq->q->tag_set->flags & BLK_MQ_F_SHARED_POLL_CQ))
+		return false;
+
+	/* Only dispatch earlier for a homogeneous group on this queue. */
+	rq_list_for_each(&plug->mq_list, prev) {
+		if (prev->q != rq->q || !lab_small_read(prev))
+			return false;
+	}
+	return true;
+}
+
 static void blk_add_rq_to_plug(struct blk_plug *plug, struct request *rq)
 {
 	struct request *last = rq_list_peek(&plug->mq_list);
@@ -1395,7 +1446,8 @@ static void blk_add_rq_to_plug(struct blk_plug *plug, struct request *rq)
 		trace_block_plug(rq->q);
 	} else if (plug->rq_count >= blk_plug_max_rq_count(plug) ||
 		   (!blk_queue_nomerges(rq->q) &&
-		    blk_rq_bytes(last) >= BLK_PLUG_FLUSH_SIZE)) {
+		    blk_rq_bytes(last) >= BLK_PLUG_FLUSH_SIZE) ||
+		   lab_read_batch_full(plug, rq)) {
 		blk_mq_flush_plug_list(plug, false);
 		last = NULL;
 		trace_block_plug(rq->q);
