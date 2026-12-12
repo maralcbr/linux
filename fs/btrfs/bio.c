@@ -1041,6 +1041,46 @@ static u32 lab_read_lead_bytes(bool hint, u32 length)
 		     (length - SZ_128K) / SZ_128K) * SZ_128K;
 }
 
+static unsigned int lab_read_pairs;
+
+static int lab_set_read_pairs(const char *val, const struct kernel_param *kp)
+{
+	unsigned int count;
+	int ret;
+
+	if (!val)
+		return -EINVAL;
+	ret = kstrtouint(val, 10, &count);
+	if (ret)
+		return ret;
+	if (count > 3)
+		return -ERANGE;
+	WRITE_ONCE(*(unsigned int *)kp->arg, count);
+	return 0;
+}
+
+static const struct kernel_param_ops lab_read_pairs_ops = {
+	.set = lab_set_read_pairs,
+	.get = param_get_uint,
+};
+module_param_cb(lab_read_pairs, &lab_read_pairs_ops, &lab_read_pairs, 0600);
+MODULE_PARM_DESC(lab_read_pairs, "Lab: allow three interior read pairs (0 off, 1-3 shift)");
+
+/* Lab only. A gap separates adjacent pairs, keeping both ends isolated. */
+static bool lab_pair_allowed(unsigned int mode, u32 remaining, u64 piece)
+{
+	unsigned int index;
+
+	if (!mode || mode > 3 || piece != SZ_64K ||
+	    remaining < SZ_128K || remaining >= SZ_1M - SZ_256K ||
+	    remaining % SZ_64K)
+		return false;
+	/* The parent iterator has advanced past this piece. */
+	index = (SZ_1M - SZ_256K - remaining) / SZ_64K - 1;
+	mode--;
+	return index >= mode && index < mode + 8 && (index - mode) % 3 < 2;
+}
+
 static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 					    struct btrfs_io_stripe *smap,
 					    u64 logical, u32 length,
@@ -1053,6 +1093,9 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 				length >= SZ_512K;
 	const bool hint = lead_large && length % SZ_64K == 0;
 	const u32 lead_bytes = lab_read_lead_bytes(hint, length);
+	const unsigned int pairs = hint && length == SZ_1M &&
+				   lead_bytes == SZ_256K && bbio->sync_direct_read ?
+				   READ_ONCE(lab_read_pairs) : 0;
 	bool defer = bbio->sync_direct_read && bbio->deferred_csum_slot &&
 		     !*bbio->deferred_csum_slot &&
 		     !btrfs_is_data_reloc_root(inode->root);
@@ -1129,7 +1172,9 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 			bio_set_flag(&split->bio, BIO_CRYPT_INLINE_HINT);
 		split->sync_direct_read = bbio->sync_direct_read;
 		split->saved_iter = split->bio.bi_iter;
-		split->bio.bi_opf |= REQ_NOMERGE;
+		/* Never clear a restriction inherited from an earlier layer. */
+		if (!lab_pair_allowed(pairs, bbio->bio.bi_iter.bi_size, piece))
+			split->bio.bi_opf |= REQ_NOMERGE;
 		btrfs_bio_counter_inc_split(fs_info);
 		btrfs_submit_bio(&split->bio, NULL, smap, mirror_num);
 		smap->physical += piece;
