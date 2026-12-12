@@ -193,6 +193,7 @@ struct crypt_config {
 #endif
 	bool pcore_cpuhp_registered;
 	bool fast_xts;
+	bool lab_bh_mapping;
 	bool nonrot;
 
 	spinlock_t write_thread_lock;
@@ -2586,6 +2587,50 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 	queue_work(cc->crypt_queue, &io->work);
 }
 
+/* Lab only. Compare the two dispatch paths on one temporary mapping. */
+static bool lab_bh_read;
+
+static int lab_bh_read_set(const char *val, const struct kernel_param *kp)
+{
+	bool enabled;
+	int ret = kstrtobool(val, &enabled);
+
+	if (!ret)
+		WRITE_ONCE(lab_bh_read, enabled);
+	return ret;
+}
+
+static const struct kernel_param_ops lab_bh_read_ops = {
+	.set = lab_bh_read_set,
+	.get = param_get_bool,
+};
+module_param_cb(lab_bh_read, &lab_bh_read_ops, &lab_bh_read, 0600);
+MODULE_PARM_DESC(lab_bh_read, "Lab only: defer small XTS reads on the J416c work partition to BH");
+
+static bool lab_bh_mapping(const struct crypt_config *cc)
+{
+	const struct block_device *bdev = cc->dev->bdev;
+
+	return !IS_ENABLED(CONFIG_PREEMPT_RT) &&
+	       cc->fast_xts && cc->nonrot &&
+	       !test_bit(DM_CRYPT_SAME_CPU, &cc->flags) &&
+	       !test_bit(DM_CRYPT_HIGH_PRIORITY, &cc->flags) &&
+	       of_machine_is_compatible("apple,j416c") &&
+	       bdev_partno(bdev) == 4 &&
+	       !strcmp(bdev->bd_disk->disk_name, "nvme0n1");
+}
+
+static bool lab_bh_eligible(const struct dm_crypt_io *io)
+{
+	const struct bio *bio = io->base_bio;
+
+	return io->cc->lab_bh_mapping && READ_ONCE(lab_bh_read) &&
+	       bio_op(bio) == REQ_OP_READ && bio->bi_iter.bi_size == SZ_4K &&
+	       !in_nmi() && (in_hardirq() || in_serving_softirq()) &&
+	       !(bio->bi_opf & REQ_SWAP) && !current_is_kswapd() &&
+	       !(current->flags & PF_MEMALLOC);
+}
+
 static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 {
 	struct crypt_config *cc = io->cc;
@@ -2634,6 +2679,13 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 		}
 		if (kcryptd_crypt_write_convert_nowait(io))
 			return;
+	}
+
+	/* Preserve explicit table options and all task-context fast paths. */
+	if (lab_bh_eligible(io)) {
+		INIT_WORK(&io->work, kcryptd_crypt);
+		queue_work(system_bh_wq, &io->work);
+		return;
 	}
 
 	kcryptd_queue_crypt_now(io);
@@ -3964,6 +4016,7 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 
 	cc->fast_xts = crypt_can_fast_xts(cc);
 	cc->nonrot = !blk_queue_rot(bdev_get_queue(cc->dev->bdev));
+	cc->lab_bh_mapping = lab_bh_mapping(cc);
 	crypt_init_pcore_workers(cc);
 
 	spin_lock_init(&cc->write_thread_lock);
