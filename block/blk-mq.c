@@ -5226,11 +5226,23 @@ void blk_mq_update_nr_hw_queues(struct blk_mq_tag_set *set, int nr_hw_queues)
 }
 EXPORT_SYMBOL_GPL(blk_mq_update_nr_hw_queues);
 
+static bool lab_uring_oneshot;
+module_param(lab_uring_oneshot, bool, 0600);
+
 static int blk_hctx_poll(struct request_queue *q, struct blk_mq_hw_ctx *hctx,
 			 struct io_comp_batch *iob, unsigned int flags)
 {
 	int ret;
 	unsigned long timeout = jiffies + 2;
+
+	/*
+	 * An interrupt can drain the last completion on a shared CQ.
+	 * Return to io_uring after an empty poll so it can recheck the
+	 * requests it is waiting for instead of spinning until timeout.
+	 */
+	if (iob && iob->poll_ctx && (hctx->flags & BLK_MQ_F_SHARED_POLL_CQ) &&
+	    READ_ONCE(lab_uring_oneshot))
+		flags |= BLK_POLL_ONESHOT;
 
 	do {
 		ret = q->mq_ops->poll(hctx, iob);
