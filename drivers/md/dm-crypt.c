@@ -23,6 +23,7 @@
 #include <linux/key.h>
 #include <linux/bio.h>
 #include <linux/blkdev.h>
+#include <linux/blk-bdev-poll.h>
 #include <linux/blk-integrity.h>
 #include <linux/crc32.h>
 #include <linux/mempool.h>
@@ -2377,21 +2378,20 @@ static void kcryptd_set_worker_uclamp(struct task_struct *task,
 }
 
 /*
- * On M1 Pro and M2 Max, CPU power-down trades a longer wake-up for
- * lower idle power and better single-core boost. Limit wake-up latency
- * only during a sustained stream of bulk reads, and only by opt-in.
+ * The verified-read split supplies two trailing hints for each
+ * eligible aligned range. At 1 MiB per range, sixteen hints represent
+ * 8 MiB. Require adjacent samples within 8 ms (about 1 GiB/s).
+ * Use a 20 us wake budget only while the stream continues, with a
+ * half-window recheck so the limit expires soon after the last read.
  */
-static bool apple_read_burst;
-module_param(apple_read_burst, bool, 0444);
-MODULE_PARM_DESC(apple_read_burst, "Limit P-core wake latency during bulk XTS reads on M1 Pro and M2 Max");
-
+#define CRYPT_BURST_HINTS 16
 #define CRYPT_BURST_WINDOW msecs_to_jiffies(8)
 #define CRYPT_BURST_RECHECK msecs_to_jiffies(4)
 #define CRYPT_BURST_LATENCY_US 20
 
 struct crypt_read_burst {
 	struct delayed_work work;
-	atomic_t pieces;
+	atomic_t hints;
 	atomic_long_t last;
 	bool held;
 	unsigned int nr;
@@ -2433,9 +2433,8 @@ static void crypt_read_latency_init(struct crypt_config *cc)
 	s32 limit = PM_QOS_RESUME_LATENCY_NO_CONSTRAINT;
 	unsigned int i;
 
-	if (!apple_read_burst || !IS_ENABLED(CONFIG_PM) ||
-	    (!of_machine_is_compatible("apple,t6000") &&
-	     !of_machine_is_compatible("apple,t6021")))
+	if (!IS_ENABLED(CONFIG_PM) || !cc->nonrot ||
+	    !blk_bdev_can_poll_direct(cc->dev->bdev))
 		return;
 
 	b = kzalloc(struct_size(b, reqs, cc->nr_pcores), GFP_KERNEL);
@@ -2456,18 +2455,11 @@ static void crypt_read_latency_init(struct crypt_config *cc)
 	cc->read_burst = b;
 }
 
-static void crypt_note_bulk_read(struct dm_crypt_io *io)
+static void crypt_note_read_hint(struct crypt_read_burst *b)
 {
-	struct crypt_read_burst *b = io->cc->read_burst;
 	unsigned long now, prev;
 
-	if (!b || io->base_bio->bi_iter.bi_size < SZ_64K)
-		return;
-	/*
-	 * Sample once per 64 pieces (at least 4 MiB). An isolated batch
-	 * cannot arm the worker. Do not take PM locks on the I/O path.
-	 */
-	if (atomic_inc_return_relaxed(&b->pieces) & 63)
+	if (!b || atomic_inc_return_relaxed(&b->hints) % CRYPT_BURST_HINTS)
 		return;
 	now = jiffies;
 	prev = atomic_long_xchg(&b->last, now);
@@ -2479,7 +2471,6 @@ static void kcryptd_pcore_read(struct kthread_work *kwork)
 {
 	struct dm_crypt_io *io = container_of(kwork, struct dm_crypt_io, kwork);
 
-	crypt_note_bulk_read(io);
 	kcryptd_crypt_read_convert(io);
 }
 
@@ -4130,6 +4121,13 @@ static int crypt_map(struct dm_target *ti, struct bio *bio)
 		io->ctx.r.req = (struct skcipher_request *)(io + 1);
 
 	if (bio_data_dir(io->base_bio) == READ) {
+		/*
+		 * Count the mapped tail once, independent of which task
+		 * drains the completion or whether decryption runs inline.
+		 * Ordinary 64 KiB reads do not carry a submitter reference.
+		 */
+		if (io->read_submitter)
+			crypt_note_read_hint(cc->read_burst);
 		if (kcryptd_io_read(io, CRYPT_MAP_READ_GFP))
 			kcryptd_queue_read(io);
 	} else
