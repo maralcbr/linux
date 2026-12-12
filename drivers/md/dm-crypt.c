@@ -2496,18 +2496,34 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 
 static unsigned int lab_inline_policy;
 module_param(lab_inline_policy, uint, 0600);
-static atomic64_t lab_seen;
-static atomic64_t lab_different;
-static atomic64_t lab_inline;
-static atomic64_t lab_other_inline;
+static DEFINE_PER_CPU(u64, lab_self_worker);
+static DEFINE_PER_CPU(u64, lab_other_worker);
+static DEFINE_PER_CPU(u64, lab_self_inline);
+static DEFINE_PER_CPU(u64, lab_other_inline);
+
+static int lab_counts_set(const char *val, const struct kernel_param *kp)
+{
+	return -EPERM;
+}
 
 static int lab_counts_get(char *buf, const struct kernel_param *kp)
 {
-	return scnprintf(buf, PAGE_SIZE, "%lld %lld %lld %lld\n",
-			 atomic64_read(&lab_seen), atomic64_read(&lab_different),
-			 atomic64_read(&lab_inline), atomic64_read(&lab_other_inline));
+	u64 sw = 0, ow = 0, si = 0, oi = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		sw += READ_ONCE(per_cpu(lab_self_worker, cpu));
+		ow += READ_ONCE(per_cpu(lab_other_worker, cpu));
+		si += READ_ONCE(per_cpu(lab_self_inline, cpu));
+		oi += READ_ONCE(per_cpu(lab_other_inline, cpu));
+	}
+	return scnprintf(buf, PAGE_SIZE, "%llu %llu %llu %llu\n",
+			 sw + ow + si + oi, ow + oi, si + oi, oi);
 }
-static const struct kernel_param_ops lab_counts_ops = { .get = lab_counts_get };
+static const struct kernel_param_ops lab_counts_ops = {
+	.set = lab_counts_set,
+	.get = lab_counts_get,
+};
 module_param_cb(lab_counts, &lab_counts_ops, NULL, 0400);
 
 static void kcryptd_queue_crypt(struct dm_crypt_io *io)
@@ -2545,16 +2561,18 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 		unsigned int policy = READ_ONCE(lab_inline_policy);
 		bool other = io->read_submitter != current;
 
-		atomic64_inc(&lab_seen);
-		if (other)
-			atomic64_inc(&lab_different);
 		if (policy == 1 || (policy == 2 && !other)) {
-			atomic64_inc(&lab_inline);
 			if (other)
-				atomic64_inc(&lab_other_inline);
+				this_cpu_inc(lab_other_inline);
+			else
+				this_cpu_inc(lab_self_inline);
 			kcryptd_crypt_read_convert_atomic(io);
 			return;
 		}
+		if (other)
+			this_cpu_inc(lab_other_worker);
+		else
+			this_cpu_inc(lab_self_worker);
 	}
 
 	if (cc->fast_xts && in_task() && !irqs_disabled() &&
