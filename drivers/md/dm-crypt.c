@@ -32,6 +32,7 @@
 #include <linux/backing-dev.h>
 #include <linux/atomic.h>
 #include <linux/scatterlist.h>
+#include <linux/sched/task.h>
 #include <linux/sched/topology.h>
 #include <uapi/linux/sched/types.h>
 #include <linux/rbtree.h>
@@ -86,6 +87,7 @@ struct convert_context {
 struct dm_crypt_io {
 	struct crypt_config *cc;
 	struct bio *base_bio;
+	struct task_struct *read_submitter;
 	u8 *integrity_metadata;
 	bool integrity_metadata_from_pool:1;
 
@@ -1824,6 +1826,17 @@ static void crypt_io_init(struct dm_crypt_io *io, struct crypt_config *cc,
 {
 	io->cc = cc;
 	io->base_bio = bio;
+	io->read_submitter = NULL;
+	/*
+	 * A shared completion queue can be drained by an unrelated task.
+	 * Pin the identity only for a hinted synchronous read. A numeric
+	 * task ID could be reused before a delayed completion.
+	 */
+	if (cc->fast_xts && bio_op(bio) == REQ_OP_READ &&
+	    bio_flagged(bio, BIO_CRYPT_INLINE_HINT) &&
+	    bio->bi_iter.bi_size == SZ_64K && in_task() &&
+	    !test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags))
+		io->read_submitter = get_task_struct(current);
 	io->sector = sector;
 	io->error = 0;
 	io->ctx.aead_recheck = false;
@@ -1869,6 +1882,9 @@ static void crypt_dec_pending(struct dm_crypt_io *io)
 		mempool_free(io->integrity_metadata, &io->cc->tag_pool);
 	else
 		kfree(io->integrity_metadata);
+
+	if (io->read_submitter)
+		put_task_struct(io->read_submitter);
 
 	base_bio->bi_status = io->error;
 
@@ -2501,8 +2517,9 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 		}
 	}
 
-	/* A poller can complete a different task's read. Bound its work. */
-	if (cc->fast_xts && bio_op(io->base_bio) == REQ_OP_READ &&
+	/* Only the original submitter may take the hinted inline path. */
+	if (io->read_submitter == current &&
+	    cc->fast_xts && bio_op(io->base_bio) == REQ_OP_READ &&
 	    bio_flagged(io->base_bio, BIO_CRYPT_INLINE_HINT) &&
 	    io->base_bio->bi_iter.bi_size == SZ_64K &&
 	    in_task() && preemptible() && !irqs_disabled() &&
