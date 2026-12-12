@@ -2456,12 +2456,45 @@ static void crypt_read_latency_init(struct crypt_config *cc)
 	cc->read_burst = b;
 }
 
+/* Lab only. The existing boot-time opt-in is still required. */
+static unsigned int lab_burst_mode;
+
+static int lab_set_burst_mode(const char *val, const struct kernel_param *kp)
+{
+	unsigned int mode;
+	int ret;
+
+	if (!val)
+		return -EINVAL;
+	ret = kstrtouint(val, 10, &mode);
+	if (ret)
+		return ret;
+	if (mode > 2)
+		return -ERANGE;
+	WRITE_ONCE(*(unsigned int *)kp->arg, mode);
+	return 0;
+}
+
+static const struct kernel_param_ops lab_burst_ops = {
+	.set = lab_set_burst_mode,
+	.get = param_get_uint,
+};
+module_param_cb(lab_burst_mode, &lab_burst_ops, &lab_burst_mode, 0600);
+MODULE_PARM_DESC(lab_burst_mode, "Lab: sample no reads, bulk reads, or 64 KiB reads");
+
+static bool lab_burst_eligible(unsigned int mode, unsigned int bytes)
+{
+	return (mode == 1 && bytes >= SZ_64K) ||
+	       (mode == 2 && bytes == SZ_64K);
+}
+
 static void crypt_note_bulk_read(struct dm_crypt_io *io)
 {
 	struct crypt_read_burst *b = io->cc->read_burst;
 	unsigned long now, prev;
 
-	if (!b || io->base_bio->bi_iter.bi_size < SZ_64K)
+	if (!b || !lab_burst_eligible(READ_ONCE(lab_burst_mode),
+				      io->base_bio->bi_iter.bi_size))
 		return;
 	/*
 	 * Sample once per 64 pieces (at least 4 MiB). An isolated batch
