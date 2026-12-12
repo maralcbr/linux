@@ -182,6 +182,7 @@ struct crypt_config {
 
 	struct workqueue_struct *io_queue;
 	struct workqueue_struct *crypt_queue;
+	struct workqueue_struct *bulk_write_queue;
 	struct kcryptd_pcore_worker *pcore_workers;
 	struct hlist_node pcore_cpuhp_node;
 	unsigned int nr_pcores;
@@ -2501,13 +2502,27 @@ static void kcryptd_crypt_read_convert_atomic(struct dm_crypt_io *io)
 	crypt_dec_pending(io);
 }
 
+static struct workqueue_struct *crypt_select_queue(struct dm_crypt_io *io)
+{
+	struct crypt_config *cc = io->cc;
+	struct bio *bio = io->base_bio;
+
+	if (cc->bulk_write_queue && bio_op(bio) == REQ_OP_WRITE &&
+	    bio->bi_iter.bi_size > SZ_16K &&
+	    !(bio->bi_opf & (REQ_SWAP | REQ_META | REQ_PREFLUSH | REQ_FUA)) &&
+	    !current_is_kswapd() && !(current->flags & PF_MEMALLOC))
+		return cc->bulk_write_queue;
+
+	return cc->crypt_queue;
+}
+
 /*
  * Bulk fast-XTS reads decrypt in place. Prefer idle performance cores
  * in a different cache cluster from the submitting CPU.
  *
  * Writes can block allocating an output buffer even when the submitter
- * is outside reclaim. Keep queued writes on the WQ_MEM_RECLAIM crypt
- * queue, including retries after a failed inline allocation.
+ * is outside reclaim. Both write queues need WQ_MEM_RECLAIM,
+ * including for retries after a failed inline allocation.
  */
 static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 {
@@ -2579,7 +2594,7 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 	}
 
 	INIT_WORK(&io->work, kcryptd_crypt);
-	queue_work(cc->crypt_queue, &io->work);
+	queue_work(crypt_select_queue(io), &io->work);
 }
 
 static void kcryptd_queue_crypt(struct dm_crypt_io *io)
@@ -3135,6 +3150,8 @@ static void crypt_dtr(struct dm_target *ti)
 
 	if (cc->io_queue)
 		destroy_workqueue(cc->io_queue);
+	if (cc->bulk_write_queue)
+		destroy_workqueue(cc->bulk_write_queue);
 	if (cc->crypt_queue)
 		destroy_workqueue(cc->crypt_queue);
 	crypt_destroy_pcore_workers(cc);
@@ -3642,11 +3659,12 @@ static bool crypt_can_fast_xts(struct crypt_config *cc)
  * Sub-block XTS repeats IV setup within each device block. On fast ANS2
  * storage, slow encryption workers can delay the whole direct write.
  * Reuse the capacity selection from the read pool, including intermediate
- * tiers. Writes still allocate on the reclaim-capable unbound queue, which
- * also handles small reads and fallback work.
+ * tiers. Keep the original queue and its affinity for small I/O, reads
+ * and crypto continuations. Fall back to it if setup fails.
  */
-static void crypt_prefer_pcore_queue(struct crypt_config *cc)
+static void crypt_init_bulk_queue(struct crypt_config *cc, const char *devname)
 {
+	struct workqueue_struct *wq;
 	struct device *dev;
 	cpumask_var_t mask;
 	unsigned int i;
@@ -3667,9 +3685,19 @@ static void crypt_prefer_pcore_queue(struct crypt_config *cc)
 	for (i = 0; i < cc->nr_pcores; i++)
 		cpumask_set_cpu(cc->pcore_workers[i].cpu, mask);
 
-	ret = workqueue_set_default_cpumask(cc->crypt_queue, mask);
-	if (ret)
-		DMDEBUG("Keeping existing crypto queue placement (%d)", ret);
+	wq = alloc_workqueue("kcryptw-%s-%d", WQ_UNBOUND | WQ_MEM_RECLAIM | WQ_SYSFS,
+			     num_online_cpus(), devname, cc->workqueue_id);
+	if (!wq)
+		goto out;
+
+	ret = workqueue_set_default_cpumask(wq, mask);
+	if (ret) {
+		DMDEBUG("Keeping single crypto queue (%d)", ret);
+		destroy_workqueue(wq);
+	} else {
+		cc->bulk_write_queue = wq;
+	}
+out:
 	free_cpumask_var(mask);
 }
 
@@ -3997,7 +4025,7 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	cc->fast_xts = crypt_can_fast_xts(cc);
 	cc->nonrot = !blk_queue_rot(bdev_get_queue(cc->dev->bdev));
 	crypt_init_pcore_workers(cc);
-	crypt_prefer_pcore_queue(cc);
+	crypt_init_bulk_queue(cc, devname);
 
 	spin_lock_init(&cc->write_thread_lock);
 	cc->write_tree = RB_ROOT;
