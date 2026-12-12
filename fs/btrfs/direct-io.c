@@ -3,6 +3,7 @@
 #include <linux/file.h>
 #include <linux/fsverity.h>
 #include <linux/iomap.h>
+#include <linux/moduleparam.h>
 #include "ctree.h"
 #include "delalloc-space.h"
 #include "direct-io.h"
@@ -927,6 +928,31 @@ static const struct iomap_ops btrfs_dio_iomap_ops = {
 #define BTRFS_DIO_POLL_MIN_SIZE		SZ_64K
 #define BTRFS_DIO_POLL_MAX_US		1000
 
+/* Lab only. Vary the read wait after all bios have been submitted. */
+static unsigned int lab_read_poll_us = BTRFS_DIO_POLL_MAX_US;
+
+static int lab_read_poll_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int us;
+	int ret;
+
+	if (!val)
+		return -EINVAL;
+	ret = kstrtouint(val, 10, &us);
+	if (ret)
+		return ret;
+	if (us > BTRFS_DIO_POLL_MAX_US)
+		return -ERANGE;
+	WRITE_ONCE(*(unsigned int *)kp->arg, us);
+	return 0;
+}
+
+static const struct kernel_param_ops lab_read_poll_ops = {
+	.set = lab_read_poll_set,
+	.get = param_get_uint,
+};
+module_param_cb(lab_read_poll_us, &lab_read_poll_ops, &lab_read_poll_us, 0600);
+
 static bool btrfs_dio_poll_cfg(const struct kiocb *iocb, size_t size,
 			       bool is_write, struct iomap_dio_poll_cfg *cfg)
 {
@@ -957,7 +983,8 @@ static bool btrfs_dio_poll_cfg(const struct kiocb *iocb, size_t size,
 
 	cfg->bdev = file_bdev(bdev_file);
 	cfg->priv = bdev_file;
-	cfg->max_us = BTRFS_DIO_POLL_MAX_US;
+	cfg->max_us = is_write ? BTRFS_DIO_POLL_MAX_US :
+		      READ_ONCE(lab_read_poll_us);
 	return true;
 }
 
