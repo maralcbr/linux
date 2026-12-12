@@ -2494,6 +2494,22 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 	queue_work(cc->crypt_queue, &io->work);
 }
 
+static unsigned int lab_inline_policy;
+module_param(lab_inline_policy, uint, 0600);
+static atomic64_t lab_seen;
+static atomic64_t lab_different;
+static atomic64_t lab_inline;
+static atomic64_t lab_other_inline;
+
+static int lab_counts_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "%lld %lld %lld %lld\n",
+			 atomic64_read(&lab_seen), atomic64_read(&lab_different),
+			 atomic64_read(&lab_inline), atomic64_read(&lab_other_inline));
+}
+static const struct kernel_param_ops lab_counts_ops = { .get = lab_counts_get };
+module_param_cb(lab_counts, &lab_counts_ops, NULL, 0400);
+
 static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 {
 	struct crypt_config *cc = io->cc;
@@ -2518,7 +2534,7 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 	}
 
 	/* Only the original submitter may take the hinted inline path. */
-	if (io->read_submitter == current &&
+	if (io->read_submitter &&
 	    cc->fast_xts && bio_op(io->base_bio) == REQ_OP_READ &&
 	    bio_flagged(io->base_bio, BIO_CRYPT_INLINE_HINT) &&
 	    io->base_bio->bi_iter.bi_size == SZ_64K &&
@@ -2526,8 +2542,19 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 	    !rcu_preempt_depth() &&
 	    !(io->base_bio->bi_opf & REQ_SWAP) && !current_is_kswapd() &&
 	    !(current->flags & PF_MEMALLOC)) {
-		kcryptd_crypt_read_convert_atomic(io);
-		return;
+		unsigned int policy = READ_ONCE(lab_inline_policy);
+		bool other = io->read_submitter != current;
+
+		atomic64_inc(&lab_seen);
+		if (other)
+			atomic64_inc(&lab_different);
+		if (policy == 1 || (policy == 2 && !other)) {
+			atomic64_inc(&lab_inline);
+			if (other)
+				atomic64_inc(&lab_other_inline);
+			kcryptd_crypt_read_convert_atomic(io);
+			return;
+		}
 	}
 
 	if (cc->fast_xts && in_task() && !irqs_disabled() &&
