@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 
+#include <linux/moduleparam.h>
 #include <linux/spinlock.h>
+#include <linux/unaligned.h>
 #include <linux/minmax.h>
 #include "misc.h"
 #include "ctree.h"
@@ -1182,6 +1184,33 @@ static bool maybe_fail_all_tickets(struct btrfs_space_info *space_info)
 	return (tickets_id != space_info->tickets_id);
 }
 
+/* Lab only. Zero disables the trial, including on the host filesystem. */
+static unsigned long lab_metadata_id;
+module_param(lab_metadata_id, ulong, 0600);
+
+static bool lab_try_second_chunk(const struct btrfs_space_info *space_info)
+{
+	const struct btrfs_fs_info *fs_info = space_info->fs_info;
+	const struct btrfs_fs_devices *devices = fs_info->fs_devices;
+	const u64 id = READ_ONCE(lab_metadata_id);
+
+	lockdep_assert_held(&space_info->lock);
+	if (!id || get_unaligned_le64(devices->fsid) != id ||
+	    btrfs_is_zoned(fs_info) || READ_ONCE(devices->num_devices) != 1 ||
+	    space_info->flags != BTRFS_BLOCK_GROUP_METADATA ||
+	    READ_ONCE(space_info->chunk_size) != SZ_1G ||
+	    space_info->total_bytes != SZ_1G)
+		return false;
+
+	/* Keep the normal commit-first path for reclaimable pinned space. */
+	if (space_info->bytes_pinned >= SZ_256M ||
+	    space_info->bytes_may_use < SZ_1G)
+		return false;
+
+	return calc_available_free_space(space_info, BTRFS_RESERVE_FLUSH_ALL) >=
+		SZ_256M;
+}
+
 static void do_async_reclaim_metadata_space(struct btrfs_space_info *space_info)
 {
 	struct btrfs_fs_info *fs_info = space_info->fs_info;
@@ -1243,7 +1272,8 @@ static void do_async_reclaim_metadata_space(struct btrfs_space_info *space_info)
 		 * commit the transaction.  If nothing has changed the next go
 		 * around then we can force a chunk allocation.
 		 */
-		if (flush_state == ALLOC_CHUNK_FORCE && !commit_cycles)
+		if (flush_state == ALLOC_CHUNK_FORCE && !commit_cycles &&
+		    !lab_try_second_chunk(space_info))
 			flush_state++;
 
 		if (flush_state > final_state) {
