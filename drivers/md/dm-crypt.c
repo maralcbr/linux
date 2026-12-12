@@ -283,7 +283,14 @@ static int lab_read_get(char *buf, const struct kernel_param *kp)
 			 (unsigned int)atomic_read(&lab_read_seen),
 			 (unsigned int)atomic_read(&lab_read_inline));
 }
-static const struct kernel_param_ops lab_read_ops = { .get = lab_read_get };
+static int lab_read_reject(const char *val, const struct kernel_param *kp)
+{
+	return -EPERM;
+}
+static const struct kernel_param_ops lab_read_ops = {
+	.get = lab_read_get,
+	.set = lab_read_reject,
+};
 module_param_cb(lab_read_counts, &lab_read_ops, NULL, 0400);
 
 static unsigned int max_read_size = 0;
