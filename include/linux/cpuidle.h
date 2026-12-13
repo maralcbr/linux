@@ -182,6 +182,7 @@ extern u64 cpuidle_poll_time(struct cpuidle_driver *drv,
 			     struct cpuidle_device *dev);
 
 extern int cpuidle_register_driver(struct cpuidle_driver *drv);
+extern bool cpuidle_latency_sensitive(unsigned int cpu, unsigned int limit_us);
 extern struct cpuidle_driver *cpuidle_get_driver(void);
 extern void cpuidle_driver_state_disabled(struct cpuidle_driver *drv, int idx,
 					bool disable);
@@ -220,6 +221,8 @@ static inline u64 cpuidle_poll_time(struct cpuidle_driver *drv,
 {return 0; }
 static inline int cpuidle_register_driver(struct cpuidle_driver *drv)
 {return -ENODEV; }
+static inline bool cpuidle_latency_sensitive(unsigned int cpu, unsigned int limit_us)
+{return false; }
 static inline struct cpuidle_driver *cpuidle_get_driver(void) {return NULL; }
 static inline void cpuidle_driver_state_disabled(struct cpuidle_driver *drv,
 					       int idx, bool disable) { }

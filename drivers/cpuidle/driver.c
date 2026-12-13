@@ -322,6 +322,46 @@ void cpuidle_unregister_driver(struct cpuidle_driver *drv)
 EXPORT_SYMBOL_GPL(cpuidle_unregister_driver);
 
 /**
+ * cpuidle_latency_sensitive - can a latency limit change idle state selection?
+ * @cpu: target CPU
+ * @limit_us: proposed resume latency limit in microseconds
+ *
+ * Check the registered states under the driver lock. This is a snapshot
+ * of the hardware capability, independent of governor and user policy.
+ *
+ * Return: true if there are states on both sides of the proposed limit.
+ */
+bool cpuidle_latency_sensitive(unsigned int cpu, unsigned int limit_us)
+{
+	bool within = false, exceeds = false;
+	struct cpuidle_driver *drv;
+	unsigned long flags;
+	int i;
+
+	if (cpu >= nr_cpu_ids || !cpu_possible(cpu))
+		return false;
+
+	spin_lock_irqsave(&cpuidle_driver_lock, flags);
+	drv = __cpuidle_get_cpu_driver(cpu);
+	if (drv) {
+		for (i = 0; i < drv->state_count; i++) {
+			const struct cpuidle_state *s = &drv->states[i];
+
+			if (s->flags & (CPUIDLE_FLAG_UNUSABLE | CPUIDLE_FLAG_POLLING))
+				continue;
+			if (s->exit_latency_ns <= (u64)limit_us * NSEC_PER_USEC)
+				within = true;
+			else
+				exceeds = true;
+		}
+	}
+	spin_unlock_irqrestore(&cpuidle_driver_lock, flags);
+
+	return within && exceeds;
+}
+EXPORT_SYMBOL_GPL(cpuidle_latency_sensitive);
+
+/**
  * cpuidle_get_driver - return the driver tied to the current CPU.
  *
  * Returns a struct cpuidle_driver pointer, or NULL if no driver is registered.

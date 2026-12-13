@@ -12,7 +12,7 @@
 #include <linux/completion.h>
 #include <linux/cpu.h>
 #include <linux/cpuhotplug.h>
-#include <linux/of.h>
+#include <linux/cpuidle.h>
 #include <linux/pm_qos.h>
 #include <linux/err.h>
 #include <linux/highmem.h>
@@ -2356,14 +2356,9 @@ static void kcryptd_set_worker_uclamp(struct task_struct *task,
 }
 
 /*
- * On M1 Pro and M2 Max, CPU power-down trades a longer wake-up for
- * lower idle power and better single-core boost. Limit wake-up latency
- * only during a sustained stream of bulk reads, and only by opt-in.
+ * Avoid a costly idle transition only while one task sustains a stream
+ * of bulk reads. Multiple readers can keep the workers busy themselves.
  */
-static bool apple_read_burst;
-module_param(apple_read_burst, bool, 0444);
-MODULE_PARM_DESC(apple_read_burst, "Limit P-core wake latency during bulk XTS reads on M1 Pro and M2 Max");
-
 #define CRYPT_BURST_WINDOW msecs_to_jiffies(8)
 #define CRYPT_BURST_RECHECK msecs_to_jiffies(4)
 #define CRYPT_BURST_LATENCY_US 20
@@ -2371,6 +2366,8 @@ MODULE_PARM_DESC(apple_read_burst, "Limit P-core wake latency during bulk XTS re
 struct crypt_read_burst {
 	struct delayed_work work;
 	atomic_t pieces;
+	atomic_t issuer;
+	atomic_long_t changed;
 	atomic_long_t last;
 	bool held;
 	unsigned int nr;
@@ -2383,7 +2380,10 @@ static void crypt_read_latency_work(struct work_struct *work)
 						 struct crypt_read_burst, work);
 	unsigned int i;
 	unsigned long last = atomic_long_read(&b->last);
-	bool hold = time_before(jiffies, last + CRYPT_BURST_WINDOW);
+	unsigned long changed = atomic_long_read(&b->changed);
+	unsigned long now = jiffies;
+	bool hold = now - last < CRYPT_BURST_WINDOW &&
+		    now - changed >= CRYPT_BURST_WINDOW;
 	s32 limit = hold ? CRYPT_BURST_LATENCY_US :
 			   PM_QOS_RESUME_LATENCY_NO_CONSTRAINT;
 
@@ -2412,10 +2412,15 @@ static void crypt_read_latency_init(struct crypt_config *cc)
 	s32 limit = PM_QOS_RESUME_LATENCY_NO_CONSTRAINT;
 	unsigned int i;
 
-	if (!apple_read_burst || !IS_ENABLED(CONFIG_PM) ||
-	    (!of_machine_is_compatible("apple,t6000") &&
-	     !of_machine_is_compatible("apple,t6021")))
+	if (!IS_ENABLED(CONFIG_PM) || !cc->nonrot ||
+	    cc->sector_size >= bdev_logical_block_size(cc->dev->bdev))
 		return;
+
+	for (i = 0; i < cc->nr_pcores; i++) {
+		if (!cpuidle_latency_sensitive(cc->pcore_workers[i].cpu,
+					       CRYPT_BURST_LATENCY_US))
+			return;
+	}
 
 	b = kzalloc(struct_size(b, reqs, cc->nr_pcores), GFP_KERNEL);
 	if (!b)
@@ -2435,20 +2440,27 @@ static void crypt_read_latency_init(struct crypt_config *cc)
 	cc->read_burst = b;
 }
 
-static void crypt_note_bulk_read(struct dm_crypt_io *io)
+static void crypt_note_bulk_read(struct crypt_read_burst *b, struct bio *bio)
 {
-	struct crypt_read_burst *b = io->cc->read_burst;
 	unsigned long now, prev;
+	pid_t issuer;
 
-	if (!b || io->base_bio->bi_iter.bi_size < SZ_64K)
+	if (!b || bio->bi_iter.bi_size < SZ_64K)
 		return;
-	/*
-	 * Sample once per 64 pieces (at least 4 MiB). An isolated batch
-	 * cannot arm the worker. Do not take PM locks on the I/O path.
-	 */
+
+	/* PID is a contention hint only. No task pointer escapes this call. */
+	issuer = task_pid_nr(current);
+	if (atomic_read(&b->issuer) != issuer) {
+		atomic_long_set(&b->changed, jiffies);
+		atomic_set(&b->issuer, issuer);
+	}
+
+	/* Require two samples of 64 pieces each and a stable submitter. */
 	if (atomic_inc_return_relaxed(&b->pieces) & 63)
 		return;
 	now = jiffies;
+	if (now - atomic_long_read(&b->changed) < CRYPT_BURST_WINDOW)
+		return;
 	prev = atomic_long_xchg(&b->last, now);
 	if (now - prev < CRYPT_BURST_WINDOW)
 		queue_delayed_work(system_dfl_wq, &b->work, 0);
@@ -2458,7 +2470,6 @@ static void kcryptd_pcore_read(struct kthread_work *kwork)
 {
 	struct dm_crypt_io *io = container_of(kwork, struct dm_crypt_io, kwork);
 
-	crypt_note_bulk_read(io);
 	kcryptd_crypt_read_convert(io);
 }
 
@@ -4062,6 +4073,7 @@ static int crypt_map(struct dm_target *ti, struct bio *bio)
 		io->ctx.r.req = (struct skcipher_request *)(io + 1);
 
 	if (bio_data_dir(io->base_bio) == READ) {
+		crypt_note_bulk_read(cc->read_burst, bio);
 		if (kcryptd_io_read(io, CRYPT_MAP_READ_GFP))
 			kcryptd_queue_read(io);
 	} else
